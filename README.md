@@ -55,16 +55,18 @@ It also refuses revoked certificates. For each certificate below the root it tak
 
 **It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
-- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes, no unpacking of compressed bodies.
-- Offers only TLS 1.3, with X25519 or P-256 and ChaCha20-Poly1305 or AES-128-GCM. It sends a key share for both groups. No HelloRetryRequest, resumption, client certificates or key updates.
+- Sends what Safari 18.4 sends: the TLS hello, the HTTP/2 settings and the headers. Two differences are known: it does not accept brotli bodies, which it cannot unpack, and over HTTP/1.1 the spelling and order of the headers were not compared with a real Safari.
+- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes. Unpacks gzip and deflate bodies.
+- Works with TLS 1.3 only, with X25519 or P-256 and AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, and zlib-compressed certificates. It also offers P-384, P-521 and TLS 1.2, as Safari does, and gives a clear error when a server insists on one of those. No resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
-- `aes128gcm`, `p256`: 772 Wycheproof cases and 6,000 random comparisons with OpenSSL, no mismatch. 511 more Wycheproof cases use sizes or key encodings that TLS 1.3 does not. Both ciphers with both groups fetch an identical 5 MB file from OpenSSL's server. They are written without secret-dependent branches or lookups; the compiled code was not inspected.
+- `aesgcm`, `p256`: 838 Wycheproof cases and 6,000 random comparisons with OpenSSL, no mismatch. 445 more Wycheproof cases use sizes or key encodings that TLS 1.3 does not. All three ciphers with both groups fetch an identical 5 MB file from OpenSSL's server. They are written without secret-dependent branches or lookups; the compiled code was not inspected.
 - `rsa`, `ecdsa`: 6,626 Wycheproof cases. The only two differences are PSS signatures with a 32-byte salt in a file for empty salts; TLS requires that salt.
 - `x509`: 5,330 server cases of x509-limbo. The chain check alone accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
 - `revocation`: the 22 x509-limbo cases with CRLs. It accepts 2 that the suite refuses, both formal: a list without its number, and a list that names another certificate twice. Signed answers (OCSP) have no such suite; they are covered by `test_certificates.sh` and unit tests.
 - `hpack`: the RFC 7541 response examples and 43,875 header blocks from the public hpack-test-case corpus, none wrong. 3,267 more assume a table larger than the client allows.
 - `http2`: unit tests with scripted and damaged frames, plus nine live cases against Node's server, one of them a 20 MB body that arrives identical.
-- `tls`: key schedule checked against the RFC 8448 trace.
+- `tls`: key schedule checked against the RFC 8448 trace. Both hellos, the first and the one after a server asks for another key, match byte for byte what a reference client sends when it replays Safari, apart from the random parts. So does the HTTP/2 opening, with `br` taken out of the recording.
+- `inflate`: 1,920 streams written by zlib, all unpacked right, and 60,000 damaged ones, where it disagrees with zlib on 2. zlib refuses those for a header field and an unused table; the unpacked data is intact.
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
 
@@ -157,6 +159,43 @@ Same script, full data in `bench/hard-aes.csv`. zillow.com now serves its page, 
 - a browser's whole fingerprint for indeed from a home connection, and for amazon with Chrome's headers.
 
 The change costs no visible time (`bench/aes.csv`, with the previous build measured right after it): handshakes differ by at most 0.5 ms. On an M4 Pro the cipher runs at 144 MB/s against 318 for ChaCha20, which is why ChaCha20 stays first in the offer, and the extra key takes 0.11 ms.
+
+### As Safari 18.4
+
+Same script, full data in `bench/hard-safari.csv`. The "reference" rows are another client that replays Safari 18.4, asked right after. The webclaw rows were collected some minutes later, because the first pass pointed at a wrong path. A page counts when its content is the site's own, whatever the status says.
+
+From the datacenter the client reaches 9 of 18 sites both times, up from 7, and reuters one time of two. webclaw reaches 9 as well: it gets zillow and not crunchbase, which by then was limiting the address.
+
+| site | before | now |
+|---|---|---|
+| zalando, bestbuy | refused | page |
+| amazon | "continue shopping" page | page |
+| reuters | refused | page 1 of 2; the reference also 1 of 2 |
+| zillow | page | refused; the reference too, though curl with Chrome's headers gets in |
+| ticketmaster, adidas, g2, indeed, etsy, leboncoin, glassdoor | refused | refused; the reference too |
+
+The client and the reference got the same result everywhere but crunchbase (the reference was rate limited) and reuters (each got in once). So what is refused now is refused to this Safari at this address, and the missing brotli made no visible difference to access.
+
+From the home connection, one request each, the client also gets the pages of ticketmaster, reuters, leboncoin and zillow. glassdoor and indeed redirect it, which it does not follow; webclaw does, and gets both pages. adidas and amazon answer with a challenge page despite a status of 200 and 202, to webclaw as well. g2 and etsy refuse both.
+
+### What the fingerprint costs
+
+Medians of total time in ms, 10 runs each, compiler build paused, evidence kept, the previous version measured right after (`bench/safari.csv`, `bench/safari-before.csv`). All 160 requests of the new version succeeded.
+
+| site | curl | client before | client as Safari |
+|---|---|---|---|
+| example.com | 45.1 | 42.8 | 44.9 |
+| www.cloudflare.com | 94.1 | 97.0 | 188.0 |
+| github.com | 312.7 | 313.6 | 237.3 |
+| en.wikipedia.org | 341.9 | 339.0 | 249.6 |
+| www.google.com | 56.9 | 46.4 | 87.4 |
+| news.ycombinator.com | 703.5 | 709.8 | 556.6 |
+| www.rust-lang.org | 26.5 | 22.1 | 22.7 |
+| httpbin.org | 317.6 | 323.1 | 323.8 |
+
+Asking for gzip makes large pages on distant servers faster. Two sites got slower. google.com sends this client a page twice the size. cloudflare.com compresses to gzip while it answers: curl asking for gzip takes as long, about 175 ms, while the reference, which accepts brotli, gets a smaller copy in 78. A brotli decoder would win that back and remove the last known difference from Safari.
+
+On an M4 Pro, AES-128-GCM runs at 201 MB/s, AES-256-GCM at 157 and ChaCha20-Poly1305 at 327. Servers now mostly pick AES, as they do for Safari.
 
 A half disguise can be worse than none: amazon and chatgpt served clients that gave their own name and turned away the same curl dressed as Chrome.
 
