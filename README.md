@@ -55,8 +55,9 @@ It also refuses revoked certificates. For each certificate below the root it tak
 
 **It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
-- Sends what Safari 18.4 sends: the TLS hello, the HTTP/2 settings and the headers. Two differences are known: it does not accept brotli bodies, which it cannot unpack, and over HTTP/1.1 the spelling and order of the headers were not compared with a real Safari.
-- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes. Unpacks gzip and deflate bodies.
+- Sends what Safari 18.4 sends: the TLS hello, the HTTP/2 settings and the headers. Over HTTP/1.1 the spelling and order of the headers were not compared with a real Safari.
+- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes. Unpacks gzip, deflate and brotli bodies.
+- Follows up to 20 redirects and prints one line per request. Cookies go back only to the site that set them and are forgotten when the run ends. It runs no JavaScript.
 - Works with TLS 1.3 only, with X25519 or P-256 and AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, and zlib-compressed certificates. It also offers P-384, P-521 and TLS 1.2, as Safari does, and gives a clear error when a server insists on one of those. No resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
 - `aesgcm`, `p256`: 838 Wycheproof cases and 6,000 random comparisons with OpenSSL, no mismatch. 445 more Wycheproof cases use sizes or key encodings that TLS 1.3 does not. All three ciphers with both groups fetch an identical 5 MB file from OpenSSL's server. They are written without secret-dependent branches or lookups; the compiled code was not inspected.
@@ -65,8 +66,10 @@ It also refuses revoked certificates. For each certificate below the root it tak
 - `revocation`: the 22 x509-limbo cases with CRLs. It accepts 2 that the suite refuses, both formal: a list without its number, and a list that names another certificate twice. Signed answers (OCSP) have no such suite; they are covered by `test_certificates.sh` and unit tests.
 - `hpack`: the RFC 7541 response examples and 43,875 header blocks from the public hpack-test-case corpus, none wrong. 3,267 more assume a table larger than the client allows.
 - `http2`: unit tests with scripted and damaged frames, plus nine live cases against Node's server, one of them a 20 MB body that arrives identical.
-- `tls`: key schedule checked against the RFC 8448 trace. Both hellos, the first and the one after a server asks for another key, match byte for byte what a reference client sends when it replays Safari, apart from the random parts. So does the HTTP/2 opening, with `br` taken out of the recording.
+- `tls`: key schedule checked against the RFC 8448 trace. Both hellos, the first and the one after a server asks for another key, match byte for byte what a reference client sends when it replays Safari, apart from the random parts. So does the HTTP/2 opening, headers and cookies included.
 - `inflate`: 1,920 streams written by zlib, all unpacked right, and 60,000 damaged ones, where it disagrees with zlib on 2. zlib refuses those for a header field and an unused table; the unpacked data is intact.
+- `brotli`: 2,668 streams written by the official encoder and 20,032 dictionary words, all right. Of 80,000 damaged streams it agrees with the official decoder on 79,745; the other 255 are whole streams followed by stray bytes, which it ignores.
+- `cookies`, redirects: unit tests, and a local server that checks what comes back. An endless redirect stops after 20.
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
 
@@ -198,5 +201,42 @@ Asking for gzip makes large pages on distant servers faster. Two sites got slowe
 On an M4 Pro, AES-128-GCM runs at 201 MB/s, AES-256-GCM at 157 and ChaCha20-Poly1305 at 327. Servers now mostly pick AES, as they do for Safari.
 
 A half disguise can be worse than none: amazon and chatgpt served clients that gave their own name and turned away the same curl dressed as Chrome.
+
+### With redirects, cookies and brotli (2026-12-19)
+
+From the datacenter, two rounds, full data in `bench/hard-brotli.csv`. Each client got the same verdict in both rounds, and the client matched the reference on all 18 sites.
+
+| result for the client | sites |
+|---|---|
+| page (9) | chatgpt, amazon, bestbuy, instagram, linkedin, nike, reuters, walmart, zalando |
+| rate limited, curl too (1) | crunchbase |
+| refused (8) | adidas, etsy, g2, glassdoor, indeed, leboncoin, ticketmaster, zillow |
+
+webclaw gets 9 as well: zillow, where the client is refused, but not reuters.
+
+From the home connection, two tries each, the client gets 14 of 18. indeed and glassdoor are new, thanks to redirects and cookies; glassdoor worked one time of two. Closed there:
+
+| site | answer |
+|---|---|
+| amazon | 200 or 202 with a page that is only a JavaScript challenge |
+| adidas | 200 with a page that is only a JavaScript challenge |
+| g2, etsy | 403 with a page that asks for JavaScript |
+
+Ten browser fingerprints were tried on those four from home and none got a page. They want JavaScript run in a browser, which this client does not do.
+
+Medians of total time in ms, 10 runs each, compiler build paused, evidence kept (`bench/brotli.csv`, `bench/brotli-before.csv`). All 160 client requests with kept evidence, 80 per version, succeeded.
+
+| site | curl | client before | client with brotli |
+|---|---|---|---|
+| example.com | 44.4 | 43.4 | 41.8 |
+| www.cloudflare.com | 101.2 | 181.4 | 91.2 |
+| github.com | 312.2 | 238.1 | 238.1 |
+| en.wikipedia.org | 341.5 | 250.5 | 249.0 |
+| www.google.com | 56.8 | 92.3 | 90.8 |
+| news.ycombinator.com | 705.3 | 537.3 | 540.3 |
+| rust-lang.org | 26.7 | 21.9 | 22.4 |
+| httpbin.org | 319.3 | 327.3 | 327.0 |
+
+Brotli halves cloudflare.com and changes nothing else. curl asks for no compression, so part of the lead on large pages is smaller downloads, not a faster client. google.com is still slower because it sends Safari a page twice the size.
 
 One or two requests per site show what happened that evening, not a success rate.
