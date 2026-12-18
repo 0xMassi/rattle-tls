@@ -1,0 +1,304 @@
+pub struct Aes128 {
+    keys: [[u64; 8]; 11],
+}
+
+impl Aes128 {
+    pub fn new(key: &[u8; 16]) -> Aes128 {
+        let mut current = *key;
+        let mut constant = 1u8;
+        let mut keys = [[0u64; 8]; 11];
+        for round in 0..11usize {
+            keys[round] = slice(&repeat(&current));
+            let mut last = [0u8; 64];
+            for i in 0..4usize {
+                last[i] = current[12 + (i + 1) % 4];
+            }
+            let mut planes = slice(&last);
+            substitute(&mut planes);
+            let replaced = join(&planes);
+            for i in 0..16usize {
+                current[i] ^= if i < 4 { replaced[i] } else { current[i - 4] };
+                if i == 0 {
+                    current[0] ^= constant;
+                }
+            }
+            constant = (constant << 1) ^ ((constant >> 7) * 0x1b);
+        }
+        Aes128 { keys }
+    }
+
+    pub fn encrypt(&self, blocks: &[u8; 64]) -> [u8; 64] {
+        let mut planes = slice(blocks);
+        add(&mut planes, &self.keys[0]);
+        for round in 1..11usize {
+            substitute(&mut planes);
+            shift_rows(&mut planes);
+            if round < 10 {
+                mix_columns(&mut planes);
+            }
+            add(&mut planes, &self.keys[round]);
+        }
+        join(&planes)
+    }
+}
+
+fn repeat(block: &[u8; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for i in 0..64usize {
+        out[i] = block[i % 16];
+    }
+    out
+}
+
+fn slice(blocks: &[u8; 64]) -> [u64; 8] {
+    let mut planes = [0u64; 8];
+    for group in 0..8usize {
+        let mut word = 0u64;
+        for i in 0..8usize {
+            word |= (blocks[8 * group + i] as u64) << (8 * i);
+        }
+        let word = transpose(word);
+        for bit in 0..8usize {
+            planes[bit] |= ((word >> (8 * bit)) & 0xff) << (8 * group);
+        }
+    }
+    planes
+}
+
+fn join(planes: &[u64; 8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for group in 0..8usize {
+        let mut word = 0u64;
+        for bit in 0..8usize {
+            word |= ((planes[bit] >> (8 * group)) & 0xff) << (8 * bit);
+        }
+        let word = transpose(word);
+        for i in 0..8usize {
+            out[8 * group + i] = (word >> (8 * i)) as u8;
+        }
+    }
+    out
+}
+
+fn transpose(word: u64) -> u64 {
+    let mut out = word;
+    for (shift, mask) in [
+        (7, 0x00aa00aa00aa00aau64),
+        (14, 0x0000cccc0000cccc),
+        (28, 0x00000000f0f0f0f0),
+    ] {
+        let swap = (out ^ (out >> shift)) & mask;
+        out ^= swap ^ (swap << shift);
+    }
+    out
+}
+
+fn add(planes: &mut [u64; 8], key: &[u64; 8]) {
+    for i in 0..8usize {
+        planes[i] ^= key[i];
+    }
+}
+
+fn shift_rows(planes: &mut [u64; 8]) {
+    for plane in planes {
+        let old = *plane;
+        *plane = (old & 0x1111111111111111)
+            | ((old >> 4) & 0x0222022202220222)
+            | ((old << 12) & 0x2000200020002000)
+            | ((old >> 8) & 0x0044004400440044)
+            | ((old << 8) & 0x4400440044004400)
+            | ((old >> 12) & 0x0008000800080008)
+            | ((old << 4) & 0x8880888088808880);
+    }
+}
+
+fn mix_columns(planes: &mut [u64; 8]) {
+    let mut next = [0u64; 8];
+    let mut pair = [0u64; 8];
+    for i in 0..8usize {
+        next[i] = rotate_column(planes[i]);
+        pair[i] = planes[i] ^ next[i];
+    }
+    for i in 0..8usize {
+        let below = if i == 0 { 0 } else { pair[i - 1] };
+        let carry = if i == 0 || i == 1 || i == 3 || i == 4 {
+            pair[7]
+        } else {
+            0
+        };
+        planes[i] = below ^ carry ^ next[i] ^ rotate_column(rotate_column(pair[i]));
+    }
+}
+
+fn rotate_column(plane: u64) -> u64 {
+    ((plane >> 1) & 0x7777777777777777) | ((plane << 3) & 0x8888888888888888)
+}
+
+fn substitute(planes: &mut [u64; 8]) {
+    let [x7, x6, x5, x4, x3, x2, x1, x0] = *planes;
+
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+
+    let t2 = y12 & y15;
+    let t4 = (y3 & y6) ^ t2;
+    let t6 = (y4 & x7) ^ t2;
+    let t7 = y13 & y16;
+    let t9 = (y5 & y1) ^ t7;
+    let t11 = (y2 & y7) ^ t7;
+    let t12 = y9 & y11;
+    let t14 = (y14 & y17) ^ t12;
+    let t16 = (y8 & y10) ^ t12;
+    let t21 = t4 ^ t14 ^ y20;
+    let t22 = t6 ^ t16 ^ y19;
+    let t23 = t9 ^ t14 ^ y21;
+    let t24 = t11 ^ t16 ^ y18;
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t29 = (t25 & t27) ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t33 = (t31 & t30) ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t40 = t25 ^ (t29 & t38);
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let t67 = t64 ^ t65;
+
+    let s3 = t53 ^ t66;
+    *planes = [
+        t48 ^ !t60,
+        t56 ^ !t62,
+        t47 ^ t65,
+        t51 ^ t66,
+        s3,
+        t55 ^ !t67,
+        t64 ^ !s3,
+        t59 ^ t63,
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Aes128, join, slice, substitute};
+    use crate::testing::{hex, unhex};
+
+    #[test]
+    fn every_byte_is_substituted_as_defined() {
+        for value in 0..=255u8 {
+            let mut inverse = 0u8;
+            for other in 0..=255u8 {
+                if multiply(value, other) == 1 {
+                    inverse = other;
+                }
+            }
+            let mut expected = 0x63;
+            for turn in 0..5 {
+                expected ^= inverse.rotate_left(turn);
+            }
+            let mut planes = slice(&[value; 64]);
+            substitute(&mut planes);
+            assert_eq!(join(&planes), [expected; 64]);
+        }
+    }
+
+    fn multiply(left: u8, right: u8) -> u8 {
+        let mut out = 0;
+        let mut power = left;
+        for bit in 0..8 {
+            if right >> bit & 1 == 1 {
+                out ^= power;
+            }
+            power = (power << 1) ^ if power >= 128 { 0x1b } else { 0 };
+        }
+        out
+    }
+
+    #[test]
+    fn fips_197_and_sp_800_38a_blocks() {
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&unhex("2b7e151628aed2a6abf7158809cf4f3c"));
+        let mut blocks = [0u8; 64];
+        blocks.copy_from_slice(&unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"));
+        assert_eq!(
+            hex(&Aes128::new(&key).encrypt(&blocks)),
+            "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf43b1cd7f598ece23881b00e3ed0306887b0c785e27e8ad3f8223207104725dd4"
+        );
+        key.copy_from_slice(&unhex("000102030405060708090a0b0c0d0e0f"));
+        blocks[..16].copy_from_slice(&unhex("00112233445566778899aabbccddeeff"));
+        assert_eq!(
+            hex(&Aes128::new(&key).encrypt(&blocks)[..16]),
+            "69c4e0d86a7b0430d8cdb78070b4c55a"
+        );
+    }
+}

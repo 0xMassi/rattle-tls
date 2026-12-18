@@ -1,3 +1,5 @@
+mod aes128;
+mod aes128gcm;
 mod bignum;
 mod chacha20;
 mod chacha20poly1305;
@@ -9,6 +11,7 @@ mod hmac;
 mod hpack;
 mod http;
 mod http2;
+mod p256;
 mod poly1305;
 mod revocation;
 mod roots;
@@ -64,6 +67,7 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
         random: random()?,
         session: random()?,
         secret: random()?,
+        p256_secret: random()?,
     };
 
     let start = Instant::now();

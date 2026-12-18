@@ -1,11 +1,13 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
-use crate::chacha20poly1305::{open, seal};
+use crate::aes128gcm;
+use crate::chacha20poly1305;
 use crate::ecdsa::Curve;
 use crate::hash::Hash;
 use crate::hkdf::{expand, extract};
 use crate::hmac::hmac;
+use crate::p256;
 use crate::poly1305::equal;
 use crate::sha256::{Sha256, digest};
 use crate::x509::{Link, PublicKey, Trust, verify_chain};
@@ -49,6 +51,7 @@ pub struct Entropy {
     pub random: [u8; 32],
     pub session: [u8; 32],
     pub secret: [u8; 32],
+    pub p256_secret: [u8; 32],
 }
 
 pub struct Identity {
@@ -86,18 +89,15 @@ impl<S: Read + Write> Tls<S> {
         tls.stream.write_all(&record)?;
 
         let answer = tls.message(2)?;
-        let theirs = server_share(&answer, &entropy.session)?;
+        let (suite, shared) = server_share(&answer, entropy)?;
         transcript.update(&answer);
         tls.at_record_boundary()?;
 
-        let Some(shared) = shared_secret(&entropy.secret, &theirs) else {
-            return Err(TlsError::Protocol("weak key share"));
-        };
         let handshake = handshake_secret(&shared);
         let hash = transcript.clone().finish();
         let client_secret = derive(&handshake, b"c hs traffic", &hash);
         let server_secret = derive(&handshake, b"s hs traffic", &hash);
-        tls.reading = Some(Keys::new(&server_secret));
+        tls.reading = Some(Keys::new(suite, &server_secret));
 
         let extensions = tls.message(8)?;
         let speaks_http2 = read_protocol(&extensions)?;
@@ -118,13 +118,13 @@ impl<S: Read + Write> Tls<S> {
 
         let hash = transcript.finish();
         let master = master_secret(&handshake);
-        tls.reading = Some(Keys::new(&derive(&master, b"s ap traffic", &hash)));
-        tls.writing = Some(Keys::new(&client_secret));
+        tls.reading = Some(Keys::new(suite, &derive(&master, b"s ap traffic", &hash)));
+        tls.writing = Some(Keys::new(suite, &client_secret));
         tls.stream.write_all(&[20, 3, 3, 0, 1, 1])?;
         let mut reply = vec![20];
         reply.extend_from_slice(&prefixed(3, &finished(&client_secret, &hash)));
         tls.send(HANDSHAKE, &reply)?;
-        tls.writing = Some(Keys::new(&derive(&master, b"c ap traffic", &hash)));
+        tls.writing = Some(Keys::new(suite, &derive(&master, b"c ap traffic", &hash)));
         identity.speaks_http2 = speaks_http2;
         Ok((tls, identity))
     }
@@ -224,7 +224,7 @@ impl<S: Read + Write> Tls<S> {
             tag.copy_from_slice(&body[length - 16..]);
             body.truncate(length - 16);
             let nonce = keys.next_nonce();
-            if open(&keys.key, &nonce, &header, &mut body, &tag).is_err() {
+            if !keys.open(&nonce, &header, &mut body, &tag) {
                 return Err(TlsError::Protocol("record fails authentication"));
             }
             while let Some(last) = body.pop() {
@@ -245,7 +245,7 @@ impl<S: Read + Write> Tls<S> {
         let length = body.len() + 16;
         let mut record = vec![DATA, 3, 3, (length >> 8) as u8, length as u8];
         let nonce = keys.next_nonce();
-        let tag = seal(&keys.key, &nonce, &record, &mut body);
+        let tag = keys.seal(&nonce, &record, &mut body);
         record.extend_from_slice(&body);
         record.extend_from_slice(&tag);
         self.stream.write_all(&record)?;
@@ -253,22 +253,59 @@ impl<S: Read + Write> Tls<S> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Suite {
+    Aes128Gcm,
+    ChaCha20Poly1305,
+}
+
+enum Key {
+    Aes128Gcm([u8; 16]),
+    ChaCha20Poly1305([u8; 32]),
+}
+
 struct Keys {
-    key: [u8; 32],
+    key: Key,
     iv: [u8; 12],
     sequence: u64,
 }
 
 impl Keys {
-    fn new(secret: &[u8; 32]) -> Keys {
-        let mut key = [0u8; 32];
-        expand_label(secret, b"key", &[], &mut key);
+    fn new(suite: Suite, secret: &[u8; 32]) -> Keys {
+        let key = match suite {
+            Suite::Aes128Gcm => {
+                let mut key = [0u8; 16];
+                expand_label(secret, b"key", &[], &mut key);
+                Key::Aes128Gcm(key)
+            }
+            Suite::ChaCha20Poly1305 => {
+                let mut key = [0u8; 32];
+                expand_label(secret, b"key", &[], &mut key);
+                Key::ChaCha20Poly1305(key)
+            }
+        };
         let mut iv = [0u8; 12];
         expand_label(secret, b"iv", &[], &mut iv);
         Keys {
             key,
             iv,
             sequence: 0,
+        }
+    }
+
+    fn seal(&self, nonce: &[u8; 12], extra: &[u8], data: &mut [u8]) -> [u8; 16] {
+        match &self.key {
+            Key::Aes128Gcm(key) => aes128gcm::seal(key, nonce, extra, data),
+            Key::ChaCha20Poly1305(key) => chacha20poly1305::seal(key, nonce, extra, data),
+        }
+    }
+
+    fn open(&self, nonce: &[u8; 12], extra: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
+        match &self.key {
+            Key::Aes128Gcm(key) => aes128gcm::open(key, nonce, extra, data, tag).is_ok(),
+            Key::ChaCha20Poly1305(key) => {
+                chacha20poly1305::open(key, nonce, extra, data, tag).is_ok()
+            }
         }
     }
 
@@ -330,13 +367,15 @@ fn client_hello(host: &str, entropy: &Entropy) -> Vec<u8> {
     name.extend_from_slice(&prefixed(2, host.as_bytes()));
     let mut share = vec![0, 29];
     share.extend_from_slice(&prefixed(2, &public_key(&entropy.secret)));
+    share.extend_from_slice(&[0, 23]);
+    share.extend_from_slice(&prefixed(2, &p256::public_key(&entropy.p256_secret)));
     let schemes = [4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1];
 
     let mut extensions = Vec::new();
     for (kind, body) in [
         (0u8, prefixed(2, &name)),
         (5, vec![1, 0, 0, 0, 0]),
-        (10, prefixed(2, &[0, 29])),
+        (10, prefixed(2, &[0, 29, 0, 23])),
         (13, prefixed(2, &schemes)),
         (16, prefixed(2, b"\x02h2\x08http/1.1")),
         (43, prefixed(1, &[3, 4])),
@@ -349,7 +388,7 @@ fn client_hello(host: &str, entropy: &Entropy) -> Vec<u8> {
     let mut body = vec![3, 3];
     body.extend_from_slice(&entropy.random);
     body.extend_from_slice(&prefixed(1, &entropy.session));
-    body.extend_from_slice(&prefixed(2, &[0x13, 0x03]));
+    body.extend_from_slice(&prefixed(2, &[0x13, 0x03, 0x13, 0x01]));
     body.extend_from_slice(&prefixed(1, &[0]));
     body.extend_from_slice(&prefixed(2, &extensions));
     let mut hello = vec![1];
@@ -357,21 +396,26 @@ fn client_hello(host: &str, entropy: &Entropy) -> Vec<u8> {
     hello
 }
 
-fn server_share(message: &[u8], session: &[u8; 32]) -> Result<[u8; 32], TlsError> {
+fn server_share(message: &[u8], entropy: &Entropy) -> Result<(Suite, [u8; 32]), TlsError> {
     let mut reader = Reader { rest: message };
     reader.take(4)?;
     if reader.number(2)? != 0x0303 {
         return Err(TlsError::Protocol("wrong legacy version"));
     }
     if reader.take(32)? == &RETRY_RANDOM[..] {
-        return Err(TlsError::Protocol("server refuses X25519"));
+        return Err(TlsError::Protocol("server accepts none of our keys"));
     }
     let length = reader.number(1)?;
-    if reader.take(length)? != &session[..] {
+    if reader.take(length)? != &entropy.session[..] {
         return Err(TlsError::Protocol("wrong session id"));
     }
-    if reader.number(2)? != 0x1303 || reader.number(1)? != 0 {
-        return Err(TlsError::Protocol("wrong cipher suite"));
+    let suite = match reader.number(2)? {
+        0x1301 => Suite::Aes128Gcm,
+        0x1303 => Suite::ChaCha20Poly1305,
+        _ => return Err(TlsError::Protocol("wrong cipher suite")),
+    };
+    if reader.number(1)? != 0 {
+        return Err(TlsError::Protocol("wrong compression"));
     }
     let length = reader.number(2)?;
     let mut extensions = Reader {
@@ -389,17 +433,23 @@ fn server_share(message: &[u8], session: &[u8; 32]) -> Result<[u8; 32], TlsError
         if kind == 43 {
             is_tls13 = body == &[3, 4][..];
         } else if kind == 51 {
-            if body.len() != 36 || body[..4] != [0, 29, 0, 32] {
+            if body.len() < 4 || number(&body[2..4]) != body.len() - 4 {
                 return Err(TlsError::Protocol("wrong key share"));
             }
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&body[4..]);
-            share = Some(key);
+            share = match (number(&body[..2]), &body[4..]) {
+                (29, theirs) if theirs.len() == 32 => {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(theirs);
+                    shared_secret(&entropy.secret, &key)
+                }
+                (23, theirs) => p256::shared_secret(&entropy.p256_secret, theirs),
+                _ => None,
+            };
         }
     }
     match share {
-        Some(key) if is_tls13 => Ok(key),
-        _ => Err(TlsError::Protocol("not TLS 1.3")),
+        Some(key) if is_tls13 => Ok((suite, key)),
+        _ => Err(TlsError::Protocol("not TLS 1.3 with one of our keys")),
     }
 }
 
@@ -568,16 +618,23 @@ mod tests {
             random: [1; 32],
             session: [2; 32],
             secret: [3; 32],
+            p256_secret: [6; 32],
         }
     }
 
     fn server_hello() -> Vec<u8> {
+        hello_with(0x03, 29, &public_key(&[4; 32]))
+    }
+
+    fn hello_with(suite: u8, group: u8, share: &[u8]) -> Vec<u8> {
         let mut body = vec![3, 3];
         body.extend_from_slice(&[9; 32]);
         body.extend_from_slice(&prefixed(1, &[2; 32]));
-        body.extend_from_slice(&[0x13, 0x03, 0]);
-        let mut extensions = vec![0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32];
-        extensions.extend_from_slice(&public_key(&[4; 32]));
+        body.extend_from_slice(&[0x13, suite, 0]);
+        let mut entry = vec![0, group];
+        entry.extend_from_slice(&prefixed(2, share));
+        let mut extensions = vec![0, 43, 0, 2, 3, 4, 0, 51];
+        extensions.extend_from_slice(&prefixed(2, &entry));
         body.extend_from_slice(&prefixed(2, &extensions));
         let mut message = vec![2];
         message.extend_from_slice(&prefixed(3, &body));
@@ -611,7 +668,14 @@ mod tests {
             hex(&server),
             "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
         );
-        assert_eq!(hex(&Keys::new(&server).iv), "5d313eb2671276ee13000b30");
+        assert_eq!(
+            hex(&Keys::new(Suite::Aes128Gcm, &server).iv),
+            "5d313eb2671276ee13000b30"
+        );
+        let Key::Aes128Gcm(key) = Keys::new(Suite::Aes128Gcm, &server).key else {
+            panic!("wrong key");
+        };
+        assert_eq!(hex(&key), "3fce516009c21727d0f2e4e86ee403bc");
         assert_eq!(
             hex(&master_secret(&secret)),
             "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
@@ -637,7 +701,7 @@ mod tests {
 
     #[test]
     fn nonces_follow_the_sequence() {
-        let mut keys = Keys::new(&[0; 32]);
+        let mut keys = Keys::new(Suite::ChaCha20Poly1305, &[0; 32]);
         let first = keys.next_nonce();
         assert_eq!(first, keys.iv);
         let mut second = first;
@@ -648,19 +712,41 @@ mod tests {
     #[test]
     fn server_hello_is_read_or_refused() {
         let good = server_hello();
-        assert_eq!(server_share(&good, &[2; 32]).unwrap(), public_key(&[4; 32]));
-        assert!(server_share(&good, &[5; 32]).is_err());
+        let shared = shared_secret(&[4; 32], &public_key(&[3; 32])).unwrap();
+        assert_eq!(
+            server_share(&good, &entropy()).unwrap(),
+            (Suite::ChaCha20Poly1305, shared)
+        );
+        let theirs = p256::public_key(&[7; 32]);
+        let shared = p256::shared_secret(&[6; 32], &theirs).unwrap();
+        assert_eq!(
+            server_share(&hello_with(0x01, 23, &theirs), &entropy()).unwrap(),
+            (Suite::Aes128Gcm, shared)
+        );
+        for (suite, group, share) in [
+            (0x02, 23, &theirs[..]),
+            (0x01, 24, &theirs),
+            (0x01, 29, &theirs),
+            (0x01, 23, &theirs[..64]),
+            (0x01, 23, &[4; 65]),
+            (0x01, 29, &[0; 32]),
+        ] {
+            assert!(server_share(&hello_with(suite, group, share), &entropy()).is_err());
+        }
+        let mut other = entropy();
+        other.session = [5; 32];
+        assert!(server_share(&good, &other).is_err());
         for length in 0..good.len() {
-            assert!(server_share(&good[..length], &[2; 32]).is_err());
+            assert!(server_share(&good[..length], &entropy()).is_err());
         }
         for i in 4..good.len() {
             let mut changed = good.clone();
             changed[i] ^= 0xff;
-            let _ = server_share(&changed, &[2; 32]);
+            let _ = server_share(&changed, &entropy());
         }
         let mut retry = good.clone();
         retry[6..38].copy_from_slice(&RETRY_RANDOM);
-        assert!(server_share(&retry, &[2; 32]).is_err());
+        assert!(server_share(&retry, &entropy()).is_err());
     }
 
     #[test]
