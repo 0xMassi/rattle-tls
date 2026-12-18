@@ -548,7 +548,17 @@ pub fn read_time(der: &mut Der<'_>) -> Option<i64> {
     if century_width == 0 {
         century = if year < 50 { 20 } else { 19 };
     }
-    let year = century * 100 + year;
+    seconds(century * 100 + year, month, day, hour, minute, second)
+}
+
+pub fn seconds(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i64> {
     if month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59 {
         return None;
     }

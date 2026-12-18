@@ -1,3 +1,5 @@
+use crate::brotli::unbrotli;
+
 const LENGTHS: [(u16, u32); 29] = [
     (3, 0),
     (4, 0),
@@ -29,6 +31,7 @@ const LENGTHS: [(u16, u32); 29] = [
     (227, 5),
     (258, 0),
 ];
+const NO_SYMBOL: u16 = u16::MAX;
 const ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
@@ -39,6 +42,7 @@ pub fn unpack(encoding: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, &'
     }
     match encoding {
         "" | "identity" => Ok(body),
+        "br" => unbrotli(&body, limit),
         "gzip" | "x-gzip" => gunzip(&body, limit),
         "deflate" if is_zlib(&body) => zlib(&body, limit),
         "deflate" => inflate(&body, limit).map(|(out, _)| out),
@@ -106,7 +110,7 @@ fn gzip_body(data: &[u8]) -> Option<&[u8]> {
     data.get(at..)
 }
 
-struct Bits<'a> {
+pub struct Bits<'a> {
     data: &'a [u8],
     at: usize,
     held: u64,
@@ -114,6 +118,32 @@ struct Bits<'a> {
 }
 
 impl<'a> Bits<'a> {
+    pub fn new(data: &'a [u8]) -> Bits<'a> {
+        Bits {
+            data,
+            at: 0,
+            held: 0,
+            count: 0,
+        }
+    }
+
+    pub fn align(&mut self) -> Result<(), &'static str> {
+        if self.take(self.count % 8)? != 0 {
+            return Err("damaged filler bits");
+        }
+        Ok(())
+    }
+
+    pub fn bytes(&mut self, count: usize) -> Result<&'a [u8], &'static str> {
+        let rest = self.rest();
+        if rest.len() < count {
+            return Err("compressed data cut short");
+        }
+        let (taken, rest) = rest.split_at(count);
+        *self = Bits::new(rest);
+        Ok(taken)
+    }
+
     fn fill(&mut self) {
         while self.count <= 56 && self.at < self.data.len() {
             self.held |= (self.data[self.at] as u64) << self.count;
@@ -131,17 +161,17 @@ impl<'a> Bits<'a> {
         Ok(())
     }
 
-    fn take(&mut self, count: u32) -> Result<usize, &'static str> {
+    pub fn take(&mut self, count: u32) -> Result<usize, &'static str> {
         self.fill();
         let out = self.held & ((1 << count) - 1);
         self.drop(count)?;
         Ok(out as usize)
     }
 
-    fn symbol(&mut self, code: &Code) -> Result<usize, &'static str> {
+    pub fn symbol(&mut self, code: &Code) -> Result<usize, &'static str> {
         self.fill();
         let entry = code.table[(self.held & ((1 << code.width) - 1)) as usize];
-        if entry == 0 {
+        if entry == NO_SYMBOL {
             return Err("code without a meaning");
         }
         self.drop((entry & 15) as u32)?;
@@ -153,13 +183,20 @@ impl<'a> Bits<'a> {
     }
 }
 
-struct Code {
+pub struct Code {
     table: Vec<u16>,
     width: u32,
 }
 
 impl Code {
-    fn new(lengths: &[u8]) -> Result<Code, &'static str> {
+    pub fn only(symbol: usize) -> Code {
+        Code {
+            table: vec![(symbol << 4) as u16],
+            width: 0,
+        }
+    }
+
+    pub fn new(lengths: &[u8]) -> Result<Code, &'static str> {
         let mut counts = [0u32; 16];
         for length in lengths {
             counts[*length as usize] += 1;
@@ -178,7 +215,7 @@ impl Code {
                 return Err("impossible code lengths");
             }
         }
-        let mut table = vec![0u16; 1 << width];
+        let mut table = vec![NO_SYMBOL; 1 << width];
         for symbol in 0..lengths.len() {
             let length = lengths[symbol] as usize;
             if length == 0 {
@@ -196,12 +233,7 @@ impl Code {
 }
 
 fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, &[u8]), &'static str> {
-    let mut bits = Bits {
-        data,
-        at: 0,
-        held: 0,
-        count: 0,
-    };
+    let mut bits = Bits::new(data);
     let mut out = Vec::new();
     loop {
         let is_last = bits.take(1)? == 1;
@@ -212,20 +244,10 @@ fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, &[u8]), &'static str> 
                 if bits.take(16)? != length ^ 0xffff {
                     return Err("damaged stored block");
                 }
-                let rest = bits.rest();
-                if rest.len() < length {
-                    return Err("compressed data cut short");
-                }
                 if length > limit - out.len() {
                     return Err("unpacked data too long");
                 }
-                out.extend_from_slice(&rest[..length]);
-                bits = Bits {
-                    data: &rest[length..],
-                    at: 0,
-                    held: 0,
-                    count: 0,
-                };
+                out.extend_from_slice(bits.bytes(length)?);
             }
             1 => {
                 let mut lengths = [8u8; 288];
@@ -410,7 +432,7 @@ mod tests {
                 Ok(expected.to_vec())
             );
         }
-        assert!(unpack("br", b"x".to_vec(), 99).is_err());
+        assert!(unpack("zstd", b"x".to_vec(), 99).is_err());
         assert!(unpack("gzip", b"hello".to_vec(), 99).is_err());
         for i in 10..gzip.len() {
             let mut changed = gzip.clone();

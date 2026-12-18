@@ -26,18 +26,20 @@ for header in "${headers[@]}"; do dress+=(-H "$header"); done
 ask() {
   local who=$1 url=$2 body=$3
   case $who in
-    curl) curl -s --http2 --max-time 30 -A webclaw-rattle-baseline -o "$body" -w '%{http_code}' "$url" ;;
-    curl-dressed) curl -s --http2 --max-time 30 "${dress[@]}" -o "$body" -w '%{http_code}' "$url" ;;
-    ours) "$out/client" "$url" "$body" 2> "$body.error" | sed 's/.*,//' ;;
+    curl) curl -sL -b "" --http2 --max-time 30 -A webclaw-rattle-baseline -o "$body" -w '%{http_code}' "$url" ;;
+    curl-dressed) curl -sL -b "" --http2 --max-time 30 "${dress[@]}" -o "$body" -w '%{http_code}' "$url" ;;
+    ours) "$out/client" "$url" "$body" 2> "$body.error" | tail -1 | sed 's/.*,//' ;;
+    reference) "$REFERENCE" -sL -b "" --max-time 30 -o "$body" -w '%{http_code}' "$url" ;;
     webclaw) timeout 40 "$webclaw" "$url" --raw-html > "$body" 2> "$body.error" && echo ok || echo failed ;;
   esac
 }
 
 echo "url,round,client,code,bytes,title" > "$out/hard.csv"
-for round in 1 2; do
-  order=(curl curl-dressed ours webclaw)
-  [ "$round" = 1 ] || order=(webclaw ours curl-dressed curl)
-  while read -r url; do
+site() {
+  local url=$1 round who body code
+  for round in 1 2; do
+    order=(curl curl-dressed ours ${REFERENCE:+reference} webclaw)
+    [ "$round" = 1 ] || order=(webclaw ${REFERENCE:+reference} ours curl-dressed curl)
     for who in "${order[@]}"; do
       body="$out/$(sed 's|https://||; s|[^a-z0-9]|_|g' <<< "$url").$round.$who"
       : > "$body"
@@ -52,7 +54,12 @@ row = [url, round_, who, code.strip(), len(text.encode()), title]
 csv.writer(open(out, "a"), lineterminator="\n").writerow(row)
 print(*row, sep=" | ", flush=True)
 PY
-      sleep 1
+      sleep 3
     done
-  done < "$urls"
-done
+  done
+}
+
+while read -r url; do
+  site "$url" &
+done < "$urls"
+wait

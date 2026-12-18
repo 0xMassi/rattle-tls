@@ -19,22 +19,39 @@ pub const HEADERS: &[(&str, &str)] = &[
     ("Sec-Fetch-Mode", "navigate"),
     ("Accept-Language", "en-US,en;q=0.9"),
     ("Priority", "u=0, i"),
-    ("Accept-Encoding", "gzip, deflate"),
+    ("Accept-Encoding", "gzip, deflate, br"),
 ];
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_DOWNLOAD: u64 = 1 << 24;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Default)]
 pub struct Response {
     pub status: u16,
+    pub location: Option<String>,
+    pub cookies: Vec<String>,
     pub body: Vec<u8>,
 }
 
-pub fn request(host: &str, path: &str) -> String {
+impl Response {
+    pub fn note(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("location") && self.location.is_none() {
+            self.location = Some(String::from(value));
+        } else if name.eq_ignore_ascii_case("set-cookie") {
+            self.cookies.push(String::from(value));
+        }
+    }
+}
+
+pub fn request(host: &str, path: &str, cookies: &str) -> String {
     let mut out = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
     for (name, value) in HEADERS {
-        out.push_str(&format!("{name}: {value}\r\n"));
+        if *name != "Priority" {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    if !cookies.is_empty() {
+        out.push_str(&format!("Cookie: {cookies}\r\n"));
     }
     out.push_str("Connection: keep-alive\r\n\r\n");
     out
@@ -115,6 +132,44 @@ pub fn split_url<'a>(url: &'a str, scheme: &str, port: u16) -> Option<(&'a str, 
     Some((host, port, path))
 }
 
+pub fn follow(url: &str, location: &str) -> Option<String> {
+    let location = location.split('#').next().unwrap_or("").trim();
+    let mut target = String::new();
+    for byte in location.bytes() {
+        if byte > 32 && byte < 127 {
+            target.push(byte as char);
+        } else {
+            target.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let site = rest.split(['/', '?']).next()?;
+    let path = rest[site.len()..].split('?').next()?;
+    let is_absolute = match target.split_once("://") {
+        Some((scheme, _)) => !scheme.contains(['/', '?']),
+        None => false,
+    };
+    let mut full = if is_absolute {
+        target
+    } else if target.starts_with("//") {
+        format!("{scheme}:{target}")
+    } else if target.starts_with('/') {
+        format!("{scheme}://{site}{target}")
+    } else if target.is_empty() || target.starts_with('?') {
+        format!("{scheme}://{site}{path}{target}")
+    } else {
+        let folder = &path[..path.rfind('/').map_or(0, |at| at)];
+        format!("{scheme}://{site}{folder}/{target}")
+    };
+    let start = full.find("://")? + 3;
+    if let Some(at) = full[start..].find(['/', '?']) {
+        if full[start + at..].starts_with('?') {
+            full.insert(start + at, '/');
+        }
+    }
+    Some(full)
+}
+
 pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'static str> {
     let Some(end) = find(received, b"\r\n\r\n") else {
         if is_closed || received.len() > 1 << 16 {
@@ -130,6 +185,10 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
         return parse(rest, is_closed);
     }
 
+    let mut response = Response {
+        status,
+        ..Response::default()
+    };
     let mut length = None;
     let mut is_chunked = false;
     let mut encoding = String::new();
@@ -147,6 +206,8 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
             is_chunked = value.eq_ignore_ascii_case("chunked");
         } else if name.eq_ignore_ascii_case("content-encoding") {
             encoding = value.to_ascii_lowercase();
+        } else {
+            response.note(name, value);
         }
     }
     if status == 204 || status == 304 {
@@ -169,8 +230,8 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
     };
     match body {
         Some(body) => {
-            let body = unpack(&encoding, body, MAX_BODY)?;
-            Ok(Some(Response { status, body }))
+            response.body = unpack(&encoding, body, MAX_BODY)?;
+            Ok(Some(response))
         }
         None if is_closed => Err("response cut short"),
         None if received.len() > 2 * MAX_BODY => Err("response too long"),
@@ -228,7 +289,7 @@ fn find(data: &[u8], wanted: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Response, parse, split_url};
+    use super::{follow, parse, request, split_url};
 
     #[test]
     fn urls_split() {
@@ -252,8 +313,8 @@ mod tests {
             assert_eq!(parse(&text[..cut], false), Ok(None));
             assert!(parse(&text[..cut], true).is_err());
         }
-        let body = body.to_vec();
-        assert_eq!(parse(text, false), Ok(Some(Response { status, body })));
+        let response = parse(text, false).unwrap().unwrap();
+        assert_eq!((response.status, &response.body[..]), (status, body));
     }
 
     #[test]
@@ -281,6 +342,47 @@ mod tests {
         let open = b"HTTP/1.1 200 OK\r\n\r\nhi";
         assert_eq!(parse(open, false), Ok(None));
         assert_eq!(parse(open, true).unwrap().unwrap().body, b"hi");
+    }
+
+    #[test]
+    fn redirects_lead_somewhere() {
+        for (from, location, to) in [
+            ("https://a.b/c/d?e", "https://x.y/z", "https://x.y/z"),
+            ("https://a.b/c/d?e", "//x.y/z", "https://x.y/z"),
+            (
+                "https://a.b/c/d?e",
+                "/z?u=https://q/",
+                "https://a.b/z?u=https://q/",
+            ),
+            ("https://a.b/c/d?e", "z", "https://a.b/c/z"),
+            (
+                "https://a.b/c/d?e",
+                "z?u=https://q/",
+                "https://a.b/c/z?u=https://q/",
+            ),
+            ("https://a.b/c/d?e", "?f", "https://a.b/c/d?f"),
+            ("https://a.b", "z#top", "https://a.b/z"),
+            ("https://a.b:9/", "https://x.y?z", "https://x.y/?z"),
+            (
+                "https://a.b:9/",
+                "/caf\u{e9} x",
+                "https://a.b:9/caf%C3%A9%20x",
+            ),
+            ("https://a.b/", "/a\r\nb", "https://a.b/a%0D%0Ab"),
+        ] {
+            assert_eq!(follow(from, location).as_deref(), Some(to), "{location}");
+        }
+    }
+
+    #[test]
+    fn response_headers_are_noted() {
+        let text = b"HTTP/1.1 302 Found\r\nLocation: /x\r\nset-cookie: a=1\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\n\r\n";
+        let response = parse(text, false).unwrap().unwrap();
+        assert_eq!(response.location.as_deref(), Some("/x"));
+        assert_eq!(response.cookies, ["a=1", "b=2; Path=/"]);
+        let sent = request("a.b", "/", "a=1");
+        assert!(sent.ends_with("\r\nCookie: a=1\r\nConnection: keep-alive\r\n\r\n"));
+        assert!(!request("a.b", "/", "").contains("Cookie"));
     }
 
     #[test]

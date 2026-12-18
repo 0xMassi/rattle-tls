@@ -1,9 +1,12 @@
 mod aes;
 mod aesgcm;
 mod bignum;
+mod brotli;
 mod chacha20;
 mod chacha20poly1305;
+mod cookies;
 mod der;
+mod dictionary;
 mod ecdsa;
 mod hash;
 mod hkdf;
@@ -29,8 +32,12 @@ use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
+use cookies::Jar;
 use http::Response;
 use tls::{Entropy, Tls};
+use x509::Trust;
+
+const MAX_HOPS: usize = 20;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -38,9 +45,8 @@ fn main() {
         eprintln!("usage: client https://host[:port]/path [file for the body]");
         std::process::exit(2);
     };
-    match fetch(&url) {
-        Ok((timings, response)) => {
-            println!("{url},{timings},{}", response.status);
+    match browse(url) {
+        Ok(response) => {
             if let Some(path) = args.next() {
                 if let Err(error) = save(&path, &response.body) {
                     eprintln!("{path}: {error}");
@@ -49,21 +55,38 @@ fn main() {
             }
         }
         Err(error) => {
-            println!("{url},,,,,,,000");
-            eprintln!("{url}: {error}");
+            eprintln!("{error}");
             std::process::exit(1);
         }
     }
+}
+
+fn browse(mut url: String) -> Result<Response, String> {
+    let trust = roots::load()?;
+    let mut jar = Jar::new();
+    for _ in 0..MAX_HOPS {
+        let (timings, response) = fetch(&url, &trust, &mut jar).map_err(|error| {
+            println!("{url},,,,,,,000");
+            format!("{url}: {error}")
+        })?;
+        println!("{url},{timings},{}", response.status);
+        match &response.location {
+            Some(location) if [301, 302, 303, 307, 308].contains(&response.status) => {
+                url = http::follow(&url, location).ok_or("redirect to nowhere")?;
+            }
+            _ => return Ok(response),
+        }
+    }
+    Err(format!("{url}: too many redirects"))
 }
 
 fn save(path: &str, body: &[u8]) -> std::io::Result<()> {
     File::create(path)?.write_all(body)
 }
 
-fn fetch(url: &str) -> Result<(String, Response), String> {
+fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), String> {
     let (host, port, path) =
         http::split_url(url, "https://", 443).ok_or("not a plain https URL")?;
-    let trust = roots::load()?;
     let entropy = Entropy {
         random: random()?,
         session: random()?,
@@ -84,7 +107,7 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
     let stream = http::dial(&addresses, Duration::from_secs(20))?;
     let connected = Instant::now();
     let (mut tls, identity) =
-        Tls::connect(stream, host, &entropy, &trust).map_err(|e| format!("TLS: {e}"))?;
+        Tls::connect(stream, host, &entropy, trust).map_err(|e| format!("TLS: {e}"))?;
     let secured = Instant::now();
     revocation::check(&identity.links, identity.staple.as_deref(), trust.now)
         .map_err(|e| format!("revocation: {e}"))?;
@@ -94,12 +117,13 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
     } else {
         format!("{host}:{port}")
     };
+    let cookies = jar.header(host, path);
     let mut exchange = None;
     let request = if identity.speaks_http2 {
         exchange = Some(http2::Exchange::new());
-        http2::request(&authority, path)?
+        http2::request(&authority, path, &cookies)?
     } else {
-        http::request(&authority, path).into_bytes()
+        http::request(&authority, path, &cookies).into_bytes()
     };
     tls.write(&request).map_err(|e| format!("send: {e}"))?;
 
@@ -141,6 +165,9 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
                 milliseconds(checked, first),
                 milliseconds(start, done),
             );
+            for line in &response.cookies {
+                jar.keep(line, host, path, trust.now);
+            }
             return Ok((timings, response));
         }
     }

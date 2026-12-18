@@ -4,5 +4,5 @@ https://github.com/
 https://en.wikipedia.org/wiki/Transport_Layer_Security
 https://www.google.com/
 https://news.ycombinator.com/
-https://www.rust-lang.org/
+https://rust-lang.org/
 https://httpbin.org/get

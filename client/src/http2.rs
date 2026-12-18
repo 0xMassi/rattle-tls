@@ -23,7 +23,7 @@ const MAX_BLOCK: usize = 1 << 18;
 const STREAM_WINDOW: u32 = 1 << 21;
 const WINDOW_GROWTH: u32 = 10_420_225;
 
-pub fn request(host: &str, path: &str) -> Result<Vec<u8>, &'static str> {
+pub fn request(host: &str, path: &str, cookies: &str) -> Result<Vec<u8>, &'static str> {
     let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     let mut settings = vec![0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 4];
     settings.extend_from_slice(&STREAM_WINDOW.to_be_bytes());
@@ -42,6 +42,9 @@ pub fn request(host: &str, path: &str) -> Result<Vec<u8>, &'static str> {
     }
     for (name, value) in HEADERS {
         block.extend_from_slice(&encode(&name.to_ascii_lowercase(), value));
+    }
+    if !cookies.is_empty() {
+        block.extend_from_slice(&encode("cookie", cookies));
     }
     if block.len() > MAX_FRAME {
         return Err("URL too long");
@@ -64,11 +67,10 @@ pub struct Exchange {
     is_greeted: bool,
     decoder: Decoder,
     block: Option<(Vec<u8>, bool)>,
-    status: Option<u16>,
+    response: Option<Response>,
     length: Option<usize>,
     encoding: String,
     unreported: usize,
-    body: Vec<u8>,
 }
 
 impl Exchange {
@@ -79,16 +81,15 @@ impl Exchange {
             is_greeted: false,
             decoder: Decoder::new(),
             block: None,
-            status: None,
+            response: None,
             length: None,
             encoding: String::new(),
             unreported: 0,
-            body: Vec::new(),
         }
     }
 
     pub fn has_started(&self) -> bool {
-        self.status.is_some()
+        self.response.is_some()
     }
 
     pub fn take(
@@ -146,11 +147,13 @@ impl Exchange {
         }
         match kind {
             DATA => {
-                if self.status.is_none() {
+                let Some(response) = &mut self.response else {
                     return Err("body before headers");
-                }
-                self.body.extend_from_slice(without_padding(flags, body)?);
-                if self.body.len() > MAX_BODY {
+                };
+                response
+                    .body
+                    .extend_from_slice(without_padding(flags, body)?);
+                if response.body.len() > MAX_BODY {
                     return Err("response too long");
                 }
                 let is_last = flags & END_STREAM != 0;
@@ -224,7 +227,7 @@ impl Exchange {
             return Ok(false);
         }
         let headers = self.decoder.decode(&block).ok_or("malformed headers")?;
-        if self.status.is_some() {
+        if self.response.is_some() {
             return if is_last {
                 Ok(true)
             } else {
@@ -234,6 +237,7 @@ impl Exchange {
         let mut status = None;
         let mut length = None;
         let mut encoding = String::new();
+        let mut response = Response::default();
         for (name, value) in &headers {
             if name == b":status" {
                 let code = match value[..] {
@@ -251,6 +255,11 @@ impl Exchange {
                 length = Some(text.parse::<usize>().map_err(|_| "bad content length")?);
             } else if name == b"content-encoding" {
                 encoding = String::from_utf8_lossy(value).to_ascii_lowercase();
+            } else {
+                response.note(
+                    &String::from_utf8_lossy(name),
+                    &String::from_utf8_lossy(value),
+                );
             }
         }
         match status {
@@ -263,7 +272,8 @@ impl Exchange {
                 }
             }
             Some(code) => {
-                self.status = Some(code);
+                response.status = code;
+                self.response = Some(response);
                 self.length = length;
                 self.encoding = encoding;
                 Ok(is_last)
@@ -272,13 +282,15 @@ impl Exchange {
     }
 
     fn finish(&mut self) -> Result<Response, &'static str> {
-        let status = self.status.ok_or("no status")?;
-        let body = std::mem::take(&mut self.body);
+        let mut response = self.response.take().ok_or("no status")?;
         match self.length {
-            Some(length) if length != body.len() && status != 304 => Err("response cut short"),
+            Some(length) if length != response.body.len() && response.status != 304 => {
+                Err("response cut short")
+            }
             _ => {
-                let body = unpack(&self.encoding, body, MAX_BODY)?;
-                Ok(Response { status, body })
+                let body = std::mem::take(&mut response.body);
+                response.body = unpack(&self.encoding, body, MAX_BODY)?;
+                Ok(response)
             }
         }
     }
@@ -320,6 +332,7 @@ mod tests {
         Ok(Some(Response {
             status: 200,
             body: body.to_vec(),
+            ..Response::default()
         }))
     }
 
@@ -397,6 +410,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn response_headers_are_noted() {
+        let block = [
+            encode(":status", "302"),
+            encode("location", "/x"),
+            encode("set-cookie", "a=1"),
+            encode("set-cookie", "b=2"),
+        ]
+        .concat();
+        let response = whole(&[(1, 5, 1, &block)]).unwrap().unwrap();
+        assert_eq!(response.location.as_deref(), Some("/x"));
+        assert_eq!(response.cookies, ["a=1", "b=2"]);
     }
 
     #[test]
@@ -509,12 +536,11 @@ mod tests {
 
     #[test]
     fn request_is_the_browsers() {
-        let recorded = "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a000018040000000000000200000000000300000064000400200000000900000001000004080000000000009f00010000fc01250000000100000000ff8287418d2f91d35d055c87a6e36e38267f04062f783f793d31408a4148b4a549275a42a13f8690e4b692d49f7ad8d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e63258700dae15c2da9fd66c7bf467fa5283752a988a4ea7fed4e25b1063d4c05e5da5370e51d8661c036b8570b753b0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f90";
-        assert_eq!(
-            hex(&request("example.com:56623", "/x?y=1").unwrap()),
-            recorded
-        );
+        let recorded = "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a000018040000000000000200000000000300000064000400200000000900000001000004080000000000009f000100012901250000000100000000ff8287418d2f91d35d055c87a6e32e3ef3bf04062f783f793d31408a4148b4a549275a42a13f8690e4b692d49f7ad8d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e63258700dae15c2da9fd66c7bf467fa5283752a988a4ea7fed4e25b1063d4c05e5da5370e51d8661c036b8570b753b0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f508d9bd9abfa5242cb40d25fa523b3609d1c01fb5105420c7aa00044cb4db8ebcf8e324859669cdd3ed48e04f83f";
+        let cookies = "a=1; session=0123456789abcdefghij; b=two";
+        let sent = request("example.com:36987", "/x?y=1", cookies).unwrap();
+        assert_eq!(hex(&sent), recorded);
         let long = "!".repeat(MAX_FRAME);
-        assert!(request("a.b", &long).is_err());
+        assert!(request("a.b", &long, "").is_err());
     }
 }
