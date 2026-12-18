@@ -51,17 +51,20 @@ On the lab machine, `client/build.sh OUTPUT` builds it with Rattle, without proo
 
 It checks certificates against the system's trusted authorities (or `SSL_CERT_FILE`): signatures up to a root, dates, usage, the site's name, and that the server owns the key. `client/test_certificates.sh CLIENT` runs it against servers with good and bad certificates.
 
-**It is still an experiment, with known gaps:** no revocation checks (CRL, OCSP), no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
+It also refuses revoked certificates. For each certificate below the root it takes the first usable evidence: the answer the server staples (OCSP), the authority's list (CRL), then a direct question to the authority (OCSP). With no usable evidence it refuses the site, except for certificates that live at most seven days and name no source. Evidence is kept for an hour in `~/.cache/webclaw-rattle`, and its signature is checked again on every use.
+
+**It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
 - Offers only TLS 1.3 with X25519 and ChaCha20-Poly1305. No HelloRetryRequest, resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
 - `rsa`, `ecdsa`: 6,626 Wycheproof cases. The only two differences are PSS signatures with a 32-byte salt in a file for empty salts; TLS requires that salt.
-- `x509`: 5,330 server cases of x509-limbo. It accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
+- `x509`: 5,330 server cases of x509-limbo. The chain check alone accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
+- `revocation`: the 22 x509-limbo cases with CRLs. It accepts 2 that the suite refuses, both formal: a list without its number, and a list that names another certificate twice. Signed answers (OCSP) have no such suite; they are covered by `test_certificates.sh` and unit tests.
 - `tls`: key schedule checked against the RFC 8448 trace.
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
 
-`bench/compare.sh` takes turns between curl, curl without certificate checks (`-k`) and the client. 10 runs each, medians in ms, full data in `bench/checked.csv`. All 80 client requests succeeded. `bench/rustc.csv` is the same comparison from before the client checked certificates.
+`bench/compare.sh` takes turns between curl, curl without certificate checks (`-k`) and the client. 10 runs each, medians in ms, full data in `bench/checked.csv`, from before revocation checks. All 80 client requests succeeded. `bench/rustc.csv` is the same comparison from before the client checked certificates.
 
 | site | tls curl | tls curl -k | tls client | total curl | total curl -k | total client |
 |---|---|---|---|---|---|---|
@@ -75,3 +78,48 @@ It checks certificates against the system's trusted authorities (or `SSL_CERT_FI
 | httpbin.org | 109.2 | 106.2 | 108.8 | 318.8 | 314.1 | 317.4 |
 
 The client reads the authorities' file before it starts the clock, which curl does inside its handshake. This is not a Rattle result yet: the compiler is still building.
+
+### Cost of revocation checks
+
+Same method, with the compiler build paused. Full data in `bench/revocation.csv`. "Kept" reuses evidence from an earlier run; "first time" starts with none. curl checks no revocation here.
+
+| site | check, kept | check, first time | total curl | total client, kept | total client, first time |
+|---|---|---|---|---|---|
+| example.com | 3.5 | 43.7 | 43.4 | 43.1 | 83.0 |
+| www.cloudflare.com | 2.1 | 8.0 | 96.6 | 96.7 | 99.0 |
+| github.com | 2.1 | 53.7 | 312.6 | 314.4 | 368.3 |
+| en.wikipedia.org | 5.4 | 84.1 | 339.0 | 337.7 | 413.9 |
+| www.google.com | 3.1 | 9.1 | 56.5 | 45.5 | 53.5 |
+| news.ycombinator.com | 5.4 | 88.2 | 704.1 | 714.5 | 795.6 |
+| www.rust-lang.org | 6.3 | 99.0 | 26.3 | 21.6 | 114.6 |
+| httpbin.org | 5.4 | 103.3 | 319.4 | 324.1 | 422.7 |
+
+One of the 80 first-time runs failed: a server of Let's Encrypt accepted the connection and sent nothing. Asked again 120 times, it did so once more. The client now gives up after 5 s and retries once; these numbers are from before that change.
+
+The largest list seen is 10 MB (DigiCert Global G2 TLS CA1, used by adidas, linkedin and instagram). Only instagram.com makes the client download it, because the other two staple an answer.
+
+## Sites that judge the client (2026-12-18)
+
+`bench/hard.sh WEBCLAW OUT` asks 18 sites with five clients, two rounds each, from the lab machine's datacenter address. "Dressed" means Chrome's headers on top of the client's own TLS. webclaw 0.7.11 also copies a browser's TLS and HTTP/2. Full data in `bench/hard.csv`; the client follows no redirects, so nike.com was also asked at its final address.
+
+| site | client, dressed | webclaw | what decides |
+|---|---|---|---|
+| nike, walmart, leboncoin, crunchbase, linkedin, instagram | page | page | nothing about TLS; leboncoin wants browser headers |
+| chatgpt | page | page 1 of 2 | curl with the same headers is refused 4 of 4, over HTTP/1.1 and HTTP/2, so likely its TLS |
+| zalando, bestbuy | no answer | page | HTTP/2: the same curl gets the page over HTTP/2 and not over HTTP/1.1 |
+| zillow | no handshake | page | it accepts neither ChaCha20 nor X25519, the only two the client offers |
+| amazon | "continue shopping" page | page | curl with the same headers fails over HTTP/2 too, so likely the fingerprint |
+| ticketmaster, adidas, g2, indeed, etsy, reuters, glassdoor | refused | refused | see below |
+
+The last seven were asked once more from a home connection, with the same two clients:
+
+| site | client, dressed | webclaw | what decides |
+|---|---|---|---|
+| ticketmaster | page | page | the address |
+| indeed | refused | page | the address, then the client |
+| glassdoor | redirect, not followed | page | the address; the client is undecided |
+| adidas, g2, etsy, reuters | refused | refused | unknown: neither the address nor copying a browser's TLS was enough |
+
+From the datacenter the client reaches 7 of 18 sites and webclaw 11, counting chatgpt. To close that gap it needs, in this order: HTTP/2 (2 sites), AES-128-GCM with P-256 (1), then a browser's fingerprint (amazon, and indeed from a home connection).
+
+One or two requests per site show what happened that evening, not a success rate.
