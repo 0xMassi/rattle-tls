@@ -18,7 +18,9 @@ headers=(
   "Sec-Fetch-Dest: document"
 )
 
-rustc --edition 2024 -O "$here/../client/src/main.rs" -o "$out/client"
+if [ -n "${CLIENT:-}" ]; then cp "$CLIENT" "$out/client"; else
+  rustc --edition 2024 -O "$here/../client/src/main.rs" -o "$out/client"
+fi
 
 dress=(-A "$agent")
 for header in "${headers[@]}"; do dress+=(-H "$header"); done
