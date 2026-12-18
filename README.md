@@ -56,8 +56,9 @@ It also refuses revoked certificates. For each certificate below the root it tak
 **It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
 - Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes, no unpacking of compressed bodies.
-- Offers only TLS 1.3 with X25519 and ChaCha20-Poly1305. No HelloRetryRequest, resumption, client certificates or key updates.
+- Offers only TLS 1.3, with X25519 or P-256 and ChaCha20-Poly1305 or AES-128-GCM. It sends a key share for both groups. No HelloRetryRequest, resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
+- `aes128gcm`, `p256`: 772 Wycheproof cases and 6,000 random comparisons with OpenSSL, no mismatch. 511 more Wycheproof cases use sizes or key encodings that TLS 1.3 does not. Both ciphers with both groups fetch an identical 5 MB file from OpenSSL's server. They are written without secret-dependent branches or lookups; the compiled code was not inspected.
 - `rsa`, `ecdsa`: 6,626 Wycheproof cases. The only two differences are PSS signatures with a 32-byte salt in a file for empty salts; TLS requires that salt.
 - `x509`: 5,330 server cases of x509-limbo. The chain check alone accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
 - `revocation`: the 22 x509-limbo cases with CRLs. It accepts 2 that the suite refuses, both formal: a list without its number, and a list that names another certificate twice. Signed answers (OCSP) have no such suite; they are covered by `test_certificates.sh` and unit tests.
@@ -146,11 +147,16 @@ Same script, full data in `bench/hard-http2.csv`. HTTP/2 opened no new site. zal
 
 leboncoin, which served every dressed client in the first run, refused all of them in this one, webclaw included, so it probably turned on the address.
 
-In this run the client, dressed, reaches 6 of 18 sites from the datacenter and webclaw 10. What would close the gap:
+In this run the client, dressed, reaches 6 of 18 sites from the datacenter and webclaw 10.
 
-- a hello that looks like a common client's, for zalando and bestbuy. That means offering more than ChaCha20 and X25519, and being able to use what is offered;
-- AES-128-GCM with P-256, for zillow;
+### With AES-128-GCM and P-256
+
+Same script, full data in `bench/hard-aes.csv`. zillow.com now serves its page, both times: the client reaches 7 sites and webclaw 10. zalando and bestbuy still refuse. What would close the gap:
+
+- a hello that looks like a common client's, for zalando and bestbuy. curl limited to TLS 1.3 is refused too, so more ciphers alone may not be enough;
 - a browser's whole fingerprint for indeed from a home connection, and for amazon with Chrome's headers.
+
+The change costs no visible time (`bench/aes.csv`, with the previous build measured right after it): handshakes differ by at most 0.5 ms. On an M4 Pro the cipher runs at 144 MB/s against 318 for ChaCha20, which is why ChaCha20 stays first in the offer, and the extra key takes 0.11 ms.
 
 A half disguise can be worse than none: amazon and chatgpt served clients that gave their own name and turned away the same curl dressed as Chrome.
 
