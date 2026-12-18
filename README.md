@@ -44,4 +44,8 @@ Loading the system CA store costs the client about 18 ms, but curl does it while
 
     rustc --edition 2024 --test -O -C overflow-checks=on crypto/src/lib.rs -o /tmp/crypto && /tmp/crypto
 
-- `sha256`: passes under rustc. Not yet compiled or proved by Rattle. The proofs will cover memory safety; a functional contract needs a move to `.rt`.
+- `sha256`: checked against NIST messages and Python's hashlib.
+- `hmac`: HMAC-SHA256, checked against RFC 4231.
+- `hkdf`: extract and expand, checked against RFC 5869. TLS 1.3's `Expand-Label` goes on top.
+
+None of these has been compiled or proved by Rattle yet. The proofs will cover memory safety; functional contracts need a move to `.rt`.
