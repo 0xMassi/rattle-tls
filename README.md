@@ -105,10 +105,10 @@ The largest list seen is 10 MB (DigiCert Global G2 TLS CA1, used by adidas, link
 | site | client, dressed | webclaw | what decides |
 |---|---|---|---|
 | nike, walmart, leboncoin, crunchbase, linkedin, instagram | page | page | nothing about TLS; leboncoin wants browser headers |
-| chatgpt | page | page 1 of 2 | curl with the same headers is refused 4 of 4, over HTTP/1.1 and HTTP/2, so likely its TLS |
+| chatgpt | page | page 1 of 2 | curl dressed as Chrome is refused 4 of 4, over HTTP/1.1 and HTTP/2, yet gets the page under its own name |
 | zalando, bestbuy | no answer | page | HTTP/2: the same curl gets the page over HTTP/2 and not over HTTP/1.1 |
 | zillow | no handshake | page | it accepts neither ChaCha20 nor X25519, the only two the client offers |
-| amazon | "continue shopping" page | page | curl with the same headers fails over HTTP/2 too, so likely the fingerprint |
+| amazon | "continue shopping" page | page | claiming to be Chrome without its TLS: with honest headers, curl and the client both get the page, though gzipped without asking, which the client cannot unpack |
 | ticketmaster, adidas, g2, indeed, etsy, reuters, glassdoor | refused | refused | see below |
 
 The last seven were asked once more from a home connection, with the same two clients:
@@ -120,6 +120,6 @@ The last seven were asked once more from a home connection, with the same two cl
 | glassdoor | redirect, not followed | page | the address; the client is undecided |
 | adidas, g2, etsy, reuters | refused | refused | unknown: neither the address nor copying a browser's TLS was enough |
 
-From the datacenter the client reaches 7 of 18 sites and webclaw 11, counting chatgpt. To close that gap it needs, in this order: HTTP/2 (2 sites), AES-128-GCM with P-256 (1), then a browser's fingerprint (amazon, and indeed from a home connection).
+From the datacenter the client reaches 7 of 18 sites and webclaw 11, counting chatgpt. To close that gap it needs, in this order: HTTP/2 (2 sites), AES-128-GCM with P-256 (1), then a browser's fingerprint (indeed from a home connection, and amazon if it keeps Chrome's headers). A half disguise can be worse than none: amazon and chatgpt served clients that gave their own name and turned away the same curl dressed as Chrome.
 
 One or two requests per site show what happened that evening, not a success rate.
