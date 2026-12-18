@@ -1,4 +1,10 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
 const MAX_BODY: usize = 1 << 26;
+const PATIENCE: Duration = Duration::from_secs(5);
+const MAX_DOWNLOAD: u64 = 1 << 24;
 
 #[derive(Debug, PartialEq)]
 pub struct Response {
@@ -10,6 +16,80 @@ pub fn request(host: &str, path: &str) -> String {
     format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: webclaw-rattle-baseline\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     )
+}
+
+pub fn download(url: &str, question: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let (host, port, path) = split_url(url, "http://", 80).ok_or("not a plain http URL")?;
+    let mut addresses = Vec::new();
+    for address in (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS: {e}"))?
+    {
+        addresses.push(address);
+    }
+    let mut stream = dial(&addresses, PATIENCE)?;
+    let mut message = request(host, path).into_bytes();
+    if let Some(question) = question {
+        message = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/ocsp-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            question.len()
+        )
+        .into_bytes();
+        message.extend_from_slice(question);
+    }
+    stream
+        .write_all(&message)
+        .map_err(|e| format!("send: {e}"))?;
+    let mut received = Vec::new();
+    stream
+        .take(MAX_DOWNLOAD)
+        .read_to_end(&mut received)
+        .map_err(|e| format!("receive: {e}"))?;
+    match parse(&received, true)? {
+        Some(response) if response.status == 200 => Ok(response.body),
+        Some(response) => Err(format!("status {}", response.status)),
+        None => Err(String::from("no response")),
+    }
+}
+
+pub fn dial(addresses: &[SocketAddr], patience: Duration) -> Result<TcpStream, String> {
+    let mut last = String::from("no address");
+    for address in addresses {
+        match TcpStream::connect_timeout(address, Duration::from_secs(5)) {
+            Ok(stream) => {
+                let limit = Some(patience);
+                stream.set_read_timeout(limit).map_err(|e| format!("{e}"))?;
+                stream
+                    .set_write_timeout(limit)
+                    .map_err(|e| format!("{e}"))?;
+                stream.set_nodelay(true).map_err(|e| format!("{e}"))?;
+                return Ok(stream);
+            }
+            Err(error) => last = format!("connect: {error}"),
+        }
+    }
+    Err(last)
+}
+
+pub fn split_url<'a>(url: &'a str, scheme: &str, port: u16) -> Option<(&'a str, u16, &'a str)> {
+    for byte in url.as_bytes() {
+        if *byte <= 32 || *byte >= 127 {
+            return None;
+        }
+    }
+    let rest = url.strip_prefix(scheme)?;
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (authority, port),
+    };
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    Some((host, port, path))
 }
 
 pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'static str> {
@@ -119,7 +199,24 @@ fn find(data: &[u8], wanted: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Response, parse};
+    use super::{Response, parse, split_url};
+
+    #[test]
+    fn urls_split() {
+        let split = |url: &'static str| split_url(url, "https://", 443);
+        assert_eq!(split("https://a.b"), Some(("a.b", 443, "/")));
+        assert_eq!(split("https://a.b:8443/x?y"), Some(("a.b", 8443, "/x?y")));
+        for bad in [
+            "http://a.b/",
+            "https://",
+            "https://a b/",
+            "https://a/\r\nx",
+            "https://u@a/",
+            "https://a:x/",
+        ] {
+            assert_eq!(split(bad), None);
+        }
+    }
 
     fn complete(text: &[u8], status: u16, body: &[u8]) {
         for cut in 0..text.len() {

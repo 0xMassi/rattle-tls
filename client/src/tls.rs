@@ -8,7 +8,7 @@ use crate::hkdf::{expand, extract};
 use crate::hmac::hmac;
 use crate::poly1305::equal;
 use crate::sha256::{Sha256, digest};
-use crate::x509::{PublicKey, Trust, verify_chain};
+use crate::x509::{Link, PublicKey, Trust, verify_chain};
 use crate::x25519::{public_key, shared_secret};
 
 const ALERT: u8 = 21;
@@ -51,6 +51,11 @@ pub struct Entropy {
     pub secret: [u8; 32],
 }
 
+pub struct Identity {
+    pub links: Vec<Link>,
+    pub staple: Option<Vec<u8>>,
+}
+
 pub struct Tls<S> {
     stream: S,
     reading: Option<Keys>,
@@ -64,7 +69,7 @@ impl<S: Read + Write> Tls<S> {
         host: &str,
         entropy: &Entropy,
         trust: &Trust,
-    ) -> Result<Tls<S>, TlsError> {
+    ) -> Result<(Tls<S>, Identity), TlsError> {
         let mut tls = Tls {
             stream,
             reading: None,
@@ -98,7 +103,7 @@ impl<S: Read + Write> Tls<S> {
         transcript.update(&certificates);
         let proof = tls.message(15)?;
         let hash = transcript.clone().finish();
-        authenticate(&certificates, &proof, &hash, host, trust)?;
+        let identity = authenticate(&certificates, &proof, &hash, host, trust)?;
         transcript.update(&proof);
         let expected = finished(&server_secret, &transcript.clone().finish());
         let finish = tls.message(20)?;
@@ -117,7 +122,7 @@ impl<S: Read + Write> Tls<S> {
         reply.extend_from_slice(&prefixed(3, &finished(&client_secret, &hash)));
         tls.send(HANDSHAKE, &reply)?;
         tls.writing = Some(Keys::new(&derive(&master, b"c ap traffic", &hash)));
-        Ok(tls)
+        Ok((tls, identity))
     }
 
     pub fn write(&mut self, data: &[u8]) -> Result<(), TlsError> {
@@ -326,6 +331,7 @@ fn client_hello(host: &str, entropy: &Entropy) -> Vec<u8> {
     let mut extensions = Vec::new();
     for (kind, body) in [
         (0u8, prefixed(2, &name)),
+        (5, vec![1, 0, 0, 0, 0]),
         (10, prefixed(2, &[0, 29])),
         (13, prefixed(2, &schemes)),
         (16, prefixed(2, &prefixed(1, b"http/1.1"))),
@@ -399,7 +405,7 @@ fn authenticate(
     hash: &[u8; 32],
     host: &str,
     trust: &Trust,
-) -> Result<(), TlsError> {
+) -> Result<Identity, TlsError> {
     let mut reader = Reader {
         rest: &certificates[4..],
     };
@@ -411,13 +417,17 @@ fn authenticate(
         return Err(TlsError::Protocol("wrong certificate list length"));
     }
     let mut chain = Vec::new();
+    let mut staple = None;
     while !reader.rest.is_empty() {
         let length = reader.number(3)?;
         chain.push(reader.take(length)?);
         let length = reader.number(2)?;
-        reader.take(length)?;
+        let extensions = reader.take(length)?;
+        if chain.len() == 1 {
+            staple = read_staple(extensions)?;
+        }
     }
-    let key = verify_chain(&chain, trust, host).map_err(TlsError::Protocol)?;
+    let (key, links) = verify_chain(&chain, trust, host).map_err(TlsError::Protocol)?;
 
     let mut reader = Reader { rest: &proof[4..] };
     let scheme = reader.number(2)?;
@@ -442,10 +452,26 @@ fn authenticate(
         _ => false,
     };
     if is_proven {
-        Ok(())
+        Ok(Identity { links, staple })
     } else {
         Err(TlsError::Protocol("server does not own its certificate"))
     }
+}
+
+fn read_staple(extensions: &[u8]) -> Result<Option<Vec<u8>>, TlsError> {
+    let mut reader = Reader { rest: extensions };
+    while !reader.rest.is_empty() {
+        let kind = reader.number(2)?;
+        let length = reader.number(2)?;
+        let mut body = Reader {
+            rest: reader.take(length)?,
+        };
+        if kind == 5 && body.number(1)? == 1 {
+            let length = body.number(3)?;
+            return Ok(Some(body.take(length)?.to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 fn expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], out: &mut [u8]) {
@@ -533,7 +559,8 @@ mod tests {
             roots: Vec::new(),
             now: 0,
         };
-        Tls::connect(Scripted { input, at: 0 }, "example.com", &entropy(), &trust)
+        let (tls, _) = Tls::connect(Scripted { input, at: 0 }, "example.com", &entropy(), &trust)?;
+        Ok(tls)
     }
 
     #[test]

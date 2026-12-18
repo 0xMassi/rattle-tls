@@ -73,6 +73,15 @@ impl<'a> Der<'a> {
         }
     }
 
+    pub fn whole(&mut self, tag: u8) -> Option<&'a [u8]> {
+        let element = self.next()?;
+        if element.tag == tag {
+            Some(element.whole)
+        } else {
+            None
+        }
+    }
+
     pub fn inside(&mut self, tag: u8) -> Option<Der<'a>> {
         Some(Der::new(self.expect(tag)?))
     }
@@ -100,9 +109,37 @@ impl<'a> Der<'a> {
     }
 }
 
+pub fn wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let length = content.len().to_be_bytes();
+    let mut out = vec![tag];
+    if content.len() < 128 {
+        out.push(content.len() as u8);
+    } else {
+        let mut first = 0;
+        while length[first] == 0 {
+            first += 1;
+        }
+        out.push(128 + (length.len() - first) as u8);
+        out.extend_from_slice(&length[first..]);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Der, INTEGER, SEQUENCE};
+    use super::{Der, INTEGER, SEQUENCE, wrap};
+
+    #[test]
+    fn wrapped_content_comes_back() {
+        for length in [0usize, 1, 127, 128, 255, 256, 65535, 65536] {
+            let content = vec![7u8; length];
+            let bytes = wrap(SEQUENCE, &content);
+            let mut der = Der::new(&bytes);
+            assert_eq!(der.expect(SEQUENCE), Some(&content[..]));
+            assert!(der.is_empty());
+        }
+    }
 
     #[test]
     fn elements_are_read() {

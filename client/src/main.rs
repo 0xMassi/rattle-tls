@@ -8,8 +8,10 @@ mod hkdf;
 mod hmac;
 mod http;
 mod poly1305;
+mod revocation;
 mod roots;
 mod rsa;
+mod sha1;
 mod sha256;
 mod sha512;
 mod tls;
@@ -18,7 +20,7 @@ mod x509;
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
 use http::Response;
@@ -41,7 +43,7 @@ fn main() {
             }
         }
         Err(error) => {
-            println!("{url},,,,,,000");
+            println!("{url},,,,,,,000");
             eprintln!("{url}: {error}");
             std::process::exit(1);
         }
@@ -53,7 +55,8 @@ fn save(path: &str, body: &[u8]) -> std::io::Result<()> {
 }
 
 fn fetch(url: &str) -> Result<(String, Response), String> {
-    let (host, port, path) = split_url(url).ok_or("not a plain https URL")?;
+    let (host, port, path) =
+        http::split_url(url, "https://", 443).ok_or("not a plain https URL")?;
     let trust = roots::load()?;
     let entropy = Entropy {
         random: random()?,
@@ -70,28 +73,14 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
         addresses.push(address);
     }
     let resolved = Instant::now();
-    let mut stream = None;
-    let mut last = String::from("no address");
-    for address in &addresses {
-        match TcpStream::connect_timeout(address, Duration::from_secs(5)) {
-            Ok(open) => {
-                stream = Some(open);
-                break;
-            }
-            Err(error) => last = format!("connect: {error}"),
-        }
-    }
-    let stream = stream.ok_or(last)?;
+    let stream = http::dial(&addresses, Duration::from_secs(20))?;
     let connected = Instant::now();
-    let limit = Some(Duration::from_secs(20));
-    stream.set_read_timeout(limit).map_err(|e| format!("{e}"))?;
-    stream
-        .set_write_timeout(limit)
-        .map_err(|e| format!("{e}"))?;
-    stream.set_nodelay(true).map_err(|e| format!("{e}"))?;
-
-    let mut tls = Tls::connect(stream, host, &entropy, &trust).map_err(|e| format!("TLS: {e}"))?;
+    let (mut tls, identity) =
+        Tls::connect(stream, host, &entropy, &trust).map_err(|e| format!("TLS: {e}"))?;
     let secured = Instant::now();
+    revocation::check(&identity.links, identity.staple.as_deref(), trust.now)
+        .map_err(|e| format!("revocation: {e}"))?;
+    let checked = Instant::now();
     tls.write(http::request(host, path).as_bytes())
         .map_err(|e| format!("send: {e}"))?;
 
@@ -109,11 +98,12 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
             let done = Instant::now();
             let first = first.unwrap_or(done);
             let timings = format!(
-                "{:.2},{:.2},{:.2},{:.2},{:.2}",
+                "{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
                 milliseconds(start, resolved),
                 milliseconds(resolved, connected),
                 milliseconds(connected, secured),
-                milliseconds(secured, first),
+                milliseconds(secured, checked),
+                milliseconds(checked, first),
                 milliseconds(start, done),
             );
             return Ok((timings, response));
@@ -134,31 +124,8 @@ fn random() -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn split_url(url: &str) -> Option<(&str, u16, &str)> {
-    for byte in url.as_bytes() {
-        if *byte <= 32 || *byte >= 127 {
-            return None;
-        }
-    }
-    let rest = url.strip_prefix("https://")?;
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok()?),
-        None => (authority, 443),
-    };
-    if host.is_empty() || host.contains('@') {
-        return None;
-    }
-    Some((host, port, path))
-}
-
 #[cfg(test)]
 mod testing {
-    use super::split_url;
-
     pub fn hex(bytes: &[u8]) -> String {
         let mut out = String::new();
         for byte in bytes {
@@ -189,24 +156,5 @@ mod testing {
             out.push(((first as usize + i) % 256) as u8);
         }
         out
-    }
-
-    #[test]
-    fn urls_split() {
-        assert_eq!(split_url("https://a.b"), Some(("a.b", 443, "/")));
-        assert_eq!(
-            split_url("https://a.b:8443/x?y"),
-            Some(("a.b", 8443, "/x?y"))
-        );
-        for bad in [
-            "http://a.b/",
-            "https://",
-            "https://a b/",
-            "https://a/\r\nx",
-            "https://u@a/",
-            "https://a:x/",
-        ] {
-            assert_eq!(split_url(bad), None);
-        }
     }
 }

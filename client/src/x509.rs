@@ -8,7 +8,11 @@ const EC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
 const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
 const P384: &[u8] = &[0x2b, 0x81, 4, 0, 0x22];
 const SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
+const ANSWER_SIGNING: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 9];
+const AUTHORITY_ACCESS: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 1, 1];
+const RESPONDER: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 0x30, 1];
 const DNS_NAME: u8 = 0x82;
+const URI: u8 = 0x86;
 const MAX_INTERMEDIATES: usize = 6;
 const MAX_SIGNATURES: usize = 50;
 
@@ -28,29 +32,60 @@ enum Algorithm {
     Ecdsa(Hash),
 }
 
-struct Certificate<'a> {
-    signed: &'a [u8],
-    algorithm: Option<Algorithm>,
+pub struct Signed<'a> {
+    whole: &'a [u8],
+    pub content: &'a [u8],
+    pub algorithm: &'a [u8],
     signature: &'a [u8],
-    issuer: &'a [u8],
+}
+
+pub struct Certificate<'a> {
+    pub signed: Signed<'a>,
+    serial: &'a [u8],
+    pub issuer: &'a [u8],
     subject: &'a [u8],
     not_before: i64,
     not_after: i64,
-    key: &'a [u8],
-    extensions: Extensions<'a>,
+    pub key: &'a [u8],
+    pub extensions: Extensions<'a>,
 }
 
-struct Extensions<'a> {
+pub struct Extensions<'a> {
     is_ca: bool,
     path_length: Option<usize>,
-    can_sign: bool,
+    pub can_sign: bool,
     can_sign_certificates: bool,
+    can_sign_lists: bool,
     can_serve: bool,
+    pub can_answer: bool,
     names: Option<&'a [u8]>,
-    has_unsupported: bool,
+    lists: Vec<String>,
+    responders: Vec<String>,
+    pub has_unsupported: bool,
 }
 
-pub fn verify_chain(chain: &[&[u8]], trust: &Trust, host: &str) -> Result<PublicKey, &'static str> {
+pub struct Extension<'a> {
+    pub object: &'a [u8],
+    pub is_critical: bool,
+    pub value: &'a [u8],
+}
+
+pub struct Link {
+    pub serial: Vec<u8>,
+    pub is_ca: bool,
+    pub lifetime: i64,
+    pub lists: Vec<String>,
+    pub responders: Vec<String>,
+    pub issuer: Vec<u8>,
+    pub key: Vec<u8>,
+    pub signs_lists: bool,
+}
+
+pub fn verify_chain(
+    chain: &[&[u8]],
+    trust: &Trust,
+    host: &str,
+) -> Result<(PublicKey, Vec<Link>), &'static str> {
     let Some((first, others)) = chain.split_first() else {
         return Err("no certificate");
     };
@@ -88,10 +123,9 @@ pub fn verify_chain(chain: &[&[u8]], trust: &Trust, host: &str) -> Result<Public
         now: trust.now,
         signatures: 0,
     };
-    if search.reaches_root(&leaf, 0) {
-        Ok(key)
-    } else {
-        Err("certificate is not from a trusted authority")
+    match search.reach_root(&leaf, 0) {
+        Some(links) => Ok((key, links)),
+        None => Err("certificate is not from a trusted authority"),
     }
 }
 
@@ -103,21 +137,24 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn reaches_root(&mut self, child: &Certificate<'a>, below: usize) -> bool {
+    fn reach_root(&mut self, child: &Certificate<'a>, below: usize) -> Option<Vec<Link>> {
         for root in self.roots {
             if self.signed(root, child, below) {
-                return true;
+                return Some(vec![child.link(root)]);
             }
         }
         if below == MAX_INTERMEDIATES {
-            return false;
+            return None;
         }
         for issuer in self.intermediates {
-            if self.signed(issuer, child, below) && self.reaches_root(issuer, below + 1) {
-                return true;
+            if self.signed(issuer, child, below) {
+                if let Some(mut links) = self.reach_root(issuer, below + 1) {
+                    links.push(child.link(issuer));
+                    return Some(links);
+                }
             }
         }
-        false
+        None
     }
 
     fn signed(&mut self, issuer: &Certificate<'a>, child: &Certificate<'a>, below: usize) -> bool {
@@ -128,15 +165,18 @@ impl<'a> Search<'a> {
             return false;
         }
         self.signatures += 1;
-        let Some(key) = read_key(issuer.key) else {
-            return false;
-        };
-        match (key, child.algorithm) {
-            (PublicKey::Rsa(key), Some(Algorithm::Pkcs1(hash))) => {
-                key.verify_pkcs1(hash, child.signed, child.signature)
+        child.signed.is_by(issuer.key)
+    }
+}
+
+impl Signed<'_> {
+    pub fn is_by(&self, key: &[u8]) -> bool {
+        match (read_key(key), read_algorithm(self.algorithm)) {
+            (Some(PublicKey::Rsa(key)), Some(Algorithm::Pkcs1(hash))) => {
+                key.verify_pkcs1(hash, self.whole, self.signature)
             }
-            (PublicKey::Ec(key), Some(Algorithm::Ecdsa(hash))) => {
-                key.verify(hash, child.signed, child.signature)
+            (Some(PublicKey::Ec(key)), Some(Algorithm::Ecdsa(hash))) => {
+                key.verify(hash, self.whole, self.signature)
             }
             _ => false,
         }
@@ -144,7 +184,20 @@ impl<'a> Search<'a> {
 }
 
 impl<'a> Certificate<'a> {
-    fn check_dates(&self, now: i64) -> Result<(), &'static str> {
+    fn link(&self, issuer: &Certificate<'a>) -> Link {
+        Link {
+            serial: self.serial.to_vec(),
+            is_ca: self.extensions.is_ca,
+            lifetime: self.not_after - self.not_before,
+            lists: self.extensions.lists.clone(),
+            responders: self.extensions.responders.clone(),
+            issuer: issuer.subject.to_vec(),
+            key: issuer.key.to_vec(),
+            signs_lists: issuer.extensions.can_sign_lists,
+        }
+    }
+
+    pub fn check_dates(&self, now: i64) -> Result<(), &'static str> {
         if now < self.not_before {
             Err("certificate is not valid yet")
         } else if now > self.not_after {
@@ -169,16 +222,11 @@ impl<'a> Certificate<'a> {
     }
 }
 
-fn parse(bytes: &[u8]) -> Option<Certificate<'_>> {
+pub fn parse(bytes: &[u8]) -> Option<Certificate<'_>> {
     let mut outer = Der::new(bytes);
     let mut certificate = outer.inside(SEQUENCE)?;
     outer.finish()?;
-    let signed = certificate.next()?;
-    if signed.tag != SEQUENCE {
-        return None;
-    }
-    let outer_algorithm = certificate.expect(SEQUENCE)?;
-    let signature = certificate.whole_bits()?;
+    let signed = read_signed(&mut certificate)?;
     certificate.finish()?;
 
     let mut body = Der::new(signed.content);
@@ -187,16 +235,16 @@ fn parse(bytes: &[u8]) -> Option<Certificate<'_>> {
         return None;
     }
     version.finish()?;
-    body.expect(INTEGER)?;
-    if body.expect(SEQUENCE)? != outer_algorithm {
+    let serial = body.expect(INTEGER)?;
+    if body.expect(SEQUENCE)? != signed.algorithm {
         return None;
     }
-    let issuer = body.expect(SEQUENCE)?;
+    let issuer = body.whole(SEQUENCE)?;
     let mut dates = body.inside(SEQUENCE)?;
     let not_before = read_time(&mut dates)?;
     let not_after = read_time(&mut dates)?;
     dates.finish()?;
-    let subject = body.expect(SEQUENCE)?;
+    let subject = body.whole(SEQUENCE)?;
     let key = body.expect(SEQUENCE)?;
     for tag in [0x81, 0x82, 0xa1, 0xa2] {
         if body.has(tag) {
@@ -206,9 +254,8 @@ fn parse(bytes: &[u8]) -> Option<Certificate<'_>> {
     let extensions = read_extensions(&mut body)?;
     body.finish()?;
     Some(Certificate {
-        signed: signed.whole,
-        algorithm: read_algorithm(outer_algorithm),
-        signature,
+        signed,
+        serial,
         issuer,
         subject,
         not_before,
@@ -216,6 +263,57 @@ fn parse(bytes: &[u8]) -> Option<Certificate<'_>> {
         key,
         extensions,
     })
+}
+
+pub fn read_signed<'a>(der: &mut Der<'a>) -> Option<Signed<'a>> {
+    let body = der.next()?;
+    if body.tag != SEQUENCE {
+        return None;
+    }
+    Some(Signed {
+        whole: body.whole,
+        content: body.content,
+        algorithm: der.expect(SEQUENCE)?,
+        signature: der.whole_bits()?,
+    })
+}
+
+pub fn read_extension<'a>(list: &mut Der<'a>) -> Option<Extension<'a>> {
+    let mut extension = list.inside(SEQUENCE)?;
+    let object = extension.expect(OBJECT)?;
+    let is_critical = extension.has(1);
+    if is_critical && extension.expect(1)? != [0xff] {
+        return None;
+    }
+    let value = extension.expect(OCTET_STRING)?;
+    extension.finish()?;
+    Some(Extension {
+        object,
+        is_critical,
+        value,
+    })
+}
+
+pub fn read_uris(point: &[u8], out: &mut Vec<String>) -> Option<()> {
+    let mut point = Der::new(point);
+    if !point.has(0xa0) {
+        return Some(());
+    }
+    let mut names = point.inside(0xa0)?;
+    point.finish()?;
+    while !names.is_empty() {
+        let name = names.next()?;
+        if name.tag == URI {
+            out.push(String::from_utf8(name.content.to_vec()).ok()?);
+        }
+    }
+    Some(())
+}
+
+pub fn key_bits(content: &[u8]) -> Option<&[u8]> {
+    let mut der = Der::new(content);
+    der.next()?;
+    der.whole_bits()
 }
 
 fn read_algorithm(content: &[u8]) -> Option<Algorithm> {
@@ -282,8 +380,12 @@ fn read_extensions<'a>(body: &mut Der<'a>) -> Option<Extensions<'a>> {
         path_length: None,
         can_sign: true,
         can_sign_certificates: true,
+        can_sign_lists: true,
         can_serve: true,
+        can_answer: false,
         names: None,
+        lists: Vec::new(),
+        responders: Vec::new(),
         has_unsupported: false,
     };
     if body.is_empty() {
@@ -294,17 +396,11 @@ fn read_extensions<'a>(body: &mut Der<'a>) -> Option<Extensions<'a>> {
     wrapper.finish()?;
     let mut seen: Vec<&[u8]> = Vec::new();
     while !list.is_empty() {
-        let mut extension = list.inside(SEQUENCE)?;
-        let object = extension.expect(OBJECT)?;
-        let mut is_critical = false;
-        if extension.has(1) {
-            if extension.expect(1)? != [0xff] {
-                return None;
-            }
-            is_critical = true;
-        }
-        let value = extension.expect(OCTET_STRING)?;
-        extension.finish()?;
+        let Extension {
+            object,
+            is_critical,
+            value,
+        } = read_extension(&mut list)?;
         for other in &seen {
             if *other == object {
                 return None;
@@ -335,17 +431,42 @@ fn read_extensions<'a>(body: &mut Der<'a>) -> Option<Extensions<'a>> {
                 }
                 out.can_sign = bits[1] & 0x80 != 0;
                 out.can_sign_certificates = bits[1] & 4 != 0;
+                out.can_sign_lists = bits[1] & 2 != 0;
             }
             [0x55, 0x1d, 37] => {
                 let mut purposes = der.inside(SEQUENCE)?;
                 out.can_serve = false;
                 while !purposes.is_empty() {
-                    if purposes.expect(OBJECT)? == SERVER_AUTH {
-                        out.can_serve = true;
-                    }
+                    let purpose = purposes.expect(OBJECT)?;
+                    out.can_serve |= purpose == SERVER_AUTH;
+                    out.can_answer |= purpose == ANSWER_SIGNING;
                 }
             }
             [0x55, 0x1d, 17] => out.names = Some(der.expect(SEQUENCE)?),
+            [0x55, 0x1d, 31] => {
+                let mut points = der.inside(SEQUENCE)?;
+                while !points.is_empty() {
+                    let mut point = points.inside(SEQUENCE)?;
+                    if point.has(0xa0) {
+                        let names = point.expect(0xa0)?;
+                        if point.is_empty() {
+                            read_uris(names, &mut out.lists)?;
+                        }
+                    }
+                }
+            }
+            AUTHORITY_ACCESS => {
+                let mut services = der.inside(SEQUENCE)?;
+                while !services.is_empty() {
+                    let mut service = services.inside(SEQUENCE)?;
+                    let method = service.expect(OBJECT)?;
+                    let place = service.next()?;
+                    if method == RESPONDER && place.tag == URI {
+                        out.responders
+                            .push(String::from_utf8(place.content.to_vec()).ok()?);
+                    }
+                }
+            }
             [0x55, 0x1d, 30] => {
                 out.has_unsupported = true;
                 continue;
@@ -403,7 +524,7 @@ fn matches(pattern: &[u8], host: &[u8]) -> bool {
     !pattern.contains(&b'*') && pattern.eq_ignore_ascii_case(host)
 }
 
-fn read_time(der: &mut Der<'_>) -> Option<i64> {
+pub fn read_time(der: &mut Der<'_>) -> Option<i64> {
     let element = der.next()?;
     let (digits, century_width) = match element.tag {
         0x17 if element.content.len() == 13 => (element.content, 0),

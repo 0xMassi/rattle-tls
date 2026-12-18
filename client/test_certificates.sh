@@ -5,6 +5,7 @@ work=$(mktemp -d)
 servers=()
 trap 'kill ${servers[@]+"${servers[@]}"} 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
+export HOME=$work
 echo hello > page
 failures=0
 port=${FIRST_PORT:-4700}
@@ -44,12 +45,13 @@ make_dated() {
 }
 
 try() {
-  local title=$1 wanted=$2 leaf=$3 chain=$4 output extra=()
+  local title=$1 wanted=$2 leaf=$3 chain=$4 staple=${5:-} output extra=()
   port=$((port + 1))
   if [ -n "$chain" ]; then
     cat $chain > "$port.chain"
-    extra=(-cert_chain "$port.chain")
+    extra+=(-cert_chain "$port.chain")
   fi
+  [ -z "$staple" ] || extra+=(-status_file "$staple")
   openssl s_server -accept "127.0.0.1:$port" -tls1_3 -WWW -quiet -key "$leaf.key" -cert "$leaf.pem" \
     ${extra[@]+"${extra[@]}"} -cipher DEFAULT@SECLEVEL=0 > "$port.log" 2>&1 &
   servers+=($!)
@@ -66,14 +68,14 @@ try() {
   fi
 }
 
-ca='basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n'
+ca='basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n'
 site='basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n'
 make root self rsa "$ca" -days 30
 make other self P-256 "$ca" -days 30
-make middle root P-384 "$ca" -days 30
-make middle_rsa root rsa "$ca" -days 30
-make short root P-256 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n' -days 30
-make below_short short P-256 "$ca" -days 30
+make middle root P-384 "$ca" -days 5
+make middle_rsa root rsa "$ca" -days 5
+make short root P-256 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n' -days 5
+make below_short short P-256 "$ca" -days 5
 make_dated old_middle root "$ca" 20200101000000Z 20210101000000Z
 make constrained root P-256 "${ca}nameConstraints=critical,permitted;DNS:example.com\n" -days 30
 make p256 middle P-256 "$site" -days 5
@@ -116,5 +118,140 @@ try "issued by a site" "$untrusted" from_site "p256.pem middle.pem"
 try "chain past its length limit" "$untrusted" too_deep "below_short.pem short.pem"
 try "expired intermediate" "$untrusted" from_old old_middle.pem
 try "name-constrained intermediate" "$untrusted" from_constrained constrained.pem
+
+web=$((port + 100))
+python3 -m http.server --bind 127.0.0.1 "$web" > web.log 2>&1 &
+servers+=($!)
+disown
+
+openssl req -new -x509 -key other.key -subj /CN=middle -days 30 -out impostor.pem
+list() {
+  local name=$1 issuer=$2 key=$3 scope=$4 revoked=$5
+  shift 5
+  : > list.txt
+  for leaf in $revoked; do
+    printf 'R\t400101000000Z\t200101000000Z\t%s\tunknown\t/CN=%s\n' \
+      "$(openssl x509 -in "$leaf.pem" -noout -serial | cut -d= -f2)" "$leaf" >> list.txt
+  done
+  echo 01 > number.txt
+  printf '[ca]\ndefault_ca=d\n[d]\ndatabase=list.txt\ncrlnumber=number.txt\ndefault_md=sha256\ndefault_crl_days=5\ncrl_extensions=e\n[e]\nauthorityKeyIdentifier=keyid:always\n%b' "$scope" > list.conf
+  openssl ca -gencrl -config list.conf -cert "$issuer.pem" -keyfile "$key.key" "$@" -out list.pem 2> list.log ||
+    { cat list.log >&2; exit 1; }
+  openssl crl -in list.pem -outform DER -out "$name.crl"
+}
+
+answer() {
+  local name=$1 issuer=$2 signer=$3 state=$4 leaf=$5 serial
+  shift 5
+  serial=$(openssl x509 -in "$leaf.pem" -noout -serial | cut -d= -f2)
+  case $state in
+    good) printf 'V\t400101000000Z\t\t%s\tunknown\t/CN=x\n' "$serial" ;;
+    revoked) printf 'R\t400101000000Z\t200101000000Z\t%s\tunknown\t/CN=x\n' "$serial" ;;
+    unknown) ;;
+  esac > "$name.txt"
+  echo unique_subject=no > "$name.txt.attr"
+  openssl ocsp -index "$name.txt" -CA "$issuer.pem" -rsigner "$signer.pem" -rkey "$signer.key" \
+    -issuer "$issuer.pem" -cert "$leaf.pem" -no_nonce -noverify -respout "$name.ocsp" "$@" > "$name.log" 2>&1 ||
+    { cat "$name.log" >&2; exit 1; }
+}
+
+listed() { printf '%scrlDistributionPoints=URI:http://localhost:%s/%s.crl\n' "$site" "$web" "$1"; }
+for name in clean gone stale forged shard authorities missing garbage plain; do
+  make "on_$name" middle P-256 "$(listed "$name")" -days 30
+done
+make on_stalling middle P-256 "${site}crlDistributionPoints=URI:http://localhost:$((web + 2))/clean.crl\n" -days 30
+make silent middle P-256 "$site" -days 30
+make on_both middle P-256 "$(listed clean)\nauthorityInfoAccess=OCSP;URI:http://localhost:$((web + 1))/\n" -days 30
+make asks_good middle P-256 "${site}authorityInfoAccess=OCSP;URI:http://localhost:$((web + 1))/\n" -days 30
+make asks_bad middle P-256 "${site}authorityInfoAccess=OCSP;URI:http://localhost:$((web + 1))/\n" -days 30
+make listed_middle root P-256 "${ca}crlDistributionPoints=URI:http://localhost:$web/middles.crl\n" -days 30
+make under_listed listed_middle P-256 "$site" -days 5
+make mute_middle root P-256 "${ca/,cRLSign}crlDistributionPoints=URI:http://localhost:$web/empty.crl\n" -days 30
+make under_mute mute_middle P-256 "$(listed mute)" -days 30
+make delegate middle P-256 'keyUsage=digitalSignature\nextendedKeyUsage=OCSPSigning\n' -days 5
+make pretender middle P-256 'keyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n' -days 5
+
+list clean middle middle "" silent
+list gone middle middle "" "silent on_gone"
+list stale middle middle "" "" -crl_lastupdate 20200101000000Z -crl_nextupdate 20200201000000Z
+list forged impostor other "" ""
+scope="issuingDistributionPoint=critical,@p\n[p]\nfullname=URI:http://localhost:$web"
+list shard middle middle "$scope/another.crl\n" ""
+list authorities middle middle "$scope/authorities.crl\nonlyCA=TRUE\n" ""
+list plain middle middle "$scope/plain.crl\nonlyuser=TRUE\n" ""
+list middles root root "" listed_middle
+list empty root root "" ""
+list mute mute_middle mute_middle "" ""
+head -c 100 clean.crl > garbage.crl
+
+unsure="cannot tell if it was revoked"
+gone="certificate was revoked"
+try "list without it" ,200 on_clean middle.pem
+try "list without it, limited to sites" ,200 on_plain middle.pem
+try "list with it" "$gone" on_gone middle.pem
+try "outdated list" "$unsure" on_stale middle.pem
+try "list signed by an impostor" "$unsure" on_forged middle.pem
+try "list for other certificates" "$unsure" on_shard middle.pem
+try "list for authorities only" "$unsure" on_authorities middle.pem
+try "list that cannot be fetched" "$unsure" on_missing middle.pem
+python3 - $((web + 2)) <<'PY' &
+import socket, sys
+server = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+stalled = server.accept()
+answering = server.accept()[0]
+answering.recv(4096)
+answering.sendall(b"HTTP/1.1 200 OK\r\n\r\n" + open("clean.crl", "rb").read())
+PY
+servers+=($!)
+disown
+try "list after one stalled download" ,200 on_stalling middle.pem
+try "list cut short" "$unsure" on_garbage middle.pem
+try "list from an authority not allowed to sign one" "$unsure" under_mute mute_middle.pem
+try "revoked intermediate" "authority in the chain was revoked" under_listed listed_middle.pem
+try "month-long certificate with no source" "$unsure" silent middle.pem
+
+answer good middle middle good silent -ndays 5 -resp_no_certs
+answer bad middle middle revoked silent -ndays 5
+answer unknown middle middle unknown silent -ndays 5
+answer forever middle middle good silent
+answer swapped middle middle good on_clean -ndays 5
+answer delegated middle delegate good silent -ndays 5
+answer delegated_bad middle delegate revoked silent -ndays 5
+answer pretended middle pretender good silent -ndays 5
+try "stapled: good" ,200 silent middle.pem good.ocsp
+try "stapled: revoked" "$gone" silent middle.pem bad.ocsp
+try "stapled: unknown" "$unsure" silent middle.pem unknown.ocsp
+try "stapled: no end date" "$unsure" silent middle.pem forever.ocsp
+try "stapled: about another certificate" "$unsure" silent middle.pem swapped.ocsp
+try "stapled: signed by a delegate" ,200 silent middle.pem delegated.ocsp
+try "stapled: revoked, signed by a delegate" "$gone" silent middle.pem delegated_bad.ocsp
+try "stapled: signed by an ordinary site" "$unsure" silent middle.pem pretended.ocsp
+answer clean_bad middle middle revoked on_clean -ndays 5
+try "stapled: revoked, though the list is clean" "$gone" on_clean middle.pem clean_bad.ocsp
+python3 - <<'PY'
+data = bytearray(open("good.ocsp", "rb").read())
+data[-5] ^= 1
+open("broken.ocsp", "wb").write(data)
+PY
+try "stapled: broken signature" "$unsure" silent middle.pem broken.ocsp
+try "stapled: useless, then a clean list" ,200 on_plain middle.pem swapped.ocsp
+try "stapled: useless, then a list with it" "$gone" on_gone middle.pem swapped.ocsp
+
+answer live middle middle good asks_good -ndays 5
+answer live_bad middle middle revoked asks_bad -ndays 5
+cat live_bad.txt >> live.txt
+openssl ocsp -port $((web + 1)) -index live.txt -CA middle.pem -rsigner middle.pem -rkey middle.key -ndays 5 > responder.log 2>&1 &
+servers+=($!)
+disown
+until grep -q waiting responder.log; do kill -0 $!; done
+try "asked: good" ,200 asks_good middle.pem
+try "asked: revoked" "$gone" asks_bad middle.pem
+
+kill "${servers[@]}" 2>/dev/null || true
+servers=()
+rm -f clean.crl gone.crl
+try "kept list without it" ,200 on_clean middle.pem
+try "kept list with it" "$gone" on_gone middle.pem
+try "kept answer" ,200 asks_good middle.pem
 echo "$failures failures"
 [ "$failures" = 0 ]
