@@ -2,10 +2,13 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 use crate::chacha20poly1305::{open, seal};
+use crate::ecdsa::Curve;
+use crate::hash::Hash;
 use crate::hkdf::{expand, extract};
 use crate::hmac::hmac;
 use crate::poly1305::equal;
 use crate::sha256::{Sha256, digest};
+use crate::x509::{PublicKey, Trust, verify_chain};
 use crate::x25519::{public_key, shared_secret};
 
 const ALERT: u8 = 21;
@@ -56,7 +59,12 @@ pub struct Tls<S> {
 }
 
 impl<S: Read + Write> Tls<S> {
-    pub fn connect(stream: S, host: &str, entropy: &Entropy) -> Result<Tls<S>, TlsError> {
+    pub fn connect(
+        stream: S,
+        host: &str,
+        entropy: &Entropy,
+        trust: &Trust,
+    ) -> Result<Tls<S>, TlsError> {
         let mut tls = Tls {
             stream,
             reading: None,
@@ -85,9 +93,13 @@ impl<S: Read + Write> Tls<S> {
         let server_secret = derive(&handshake, b"s hs traffic", &hash);
         tls.reading = Some(Keys::new(&server_secret));
 
-        for kind in [8, 11, 15] {
-            transcript.update(&tls.message(kind)?);
-        }
+        transcript.update(&tls.message(8)?);
+        let certificates = tls.message(11)?;
+        transcript.update(&certificates);
+        let proof = tls.message(15)?;
+        let hash = transcript.clone().finish();
+        authenticate(&certificates, &proof, &hash, host, trust)?;
+        transcript.update(&proof);
         let expected = finished(&server_secret, &transcript.clone().finish());
         let finish = tls.message(20)?;
         if !equal(&finish[4..], &expected) {
@@ -381,6 +393,61 @@ fn server_share(message: &[u8], session: &[u8; 32]) -> Result<[u8; 32], TlsError
     }
 }
 
+fn authenticate(
+    certificates: &[u8],
+    proof: &[u8],
+    hash: &[u8; 32],
+    host: &str,
+    trust: &Trust,
+) -> Result<(), TlsError> {
+    let mut reader = Reader {
+        rest: &certificates[4..],
+    };
+    if reader.number(1)? != 0 {
+        return Err(TlsError::Protocol("wrong certificate context"));
+    }
+    let length = reader.number(3)?;
+    if length != reader.rest.len() {
+        return Err(TlsError::Protocol("wrong certificate list length"));
+    }
+    let mut chain = Vec::new();
+    while !reader.rest.is_empty() {
+        let length = reader.number(3)?;
+        chain.push(reader.take(length)?);
+        let length = reader.number(2)?;
+        reader.take(length)?;
+    }
+    let key = verify_chain(&chain, trust, host).map_err(TlsError::Protocol)?;
+
+    let mut reader = Reader { rest: &proof[4..] };
+    let scheme = reader.number(2)?;
+    let length = reader.number(2)?;
+    let signature = reader.take(length)?;
+    if !reader.rest.is_empty() {
+        return Err(TlsError::Protocol("bytes after CertificateVerify"));
+    }
+    let mut signed = vec![b' '; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    signed.extend_from_slice(hash);
+    let is_proven = match (&key, scheme) {
+        (PublicKey::Ec(key), 0x0403) if key.curve() == Curve::P256 => {
+            key.verify(Hash::Sha256, &signed, signature)
+        }
+        (PublicKey::Ec(key), 0x0503) if key.curve() == Curve::P384 => {
+            key.verify(Hash::Sha384, &signed, signature)
+        }
+        (PublicKey::Rsa(key), 0x0804) => key.verify_pss(Hash::Sha256, &signed, signature),
+        (PublicKey::Rsa(key), 0x0805) => key.verify_pss(Hash::Sha384, &signed, signature),
+        (PublicKey::Rsa(key), 0x0806) => key.verify_pss(Hash::Sha512, &signed, signature),
+        _ => false,
+    };
+    if is_proven {
+        Ok(())
+    } else {
+        Err(TlsError::Protocol("server does not own its certificate"))
+    }
+}
+
 fn expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], out: &mut [u8]) {
     let mut full = b"tls13 ".to_vec();
     full.extend_from_slice(label);
@@ -414,7 +481,7 @@ fn finished(secret: &[u8; 32], hash: &[u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{bytes, hex};
+    use crate::testing::{bytes, hex, unhex};
 
     struct Scripted {
         input: Vec<u8>,
@@ -462,7 +529,11 @@ mod tests {
     }
 
     fn connect_to(input: Vec<u8>) -> Result<Tls<Scripted>, TlsError> {
-        Tls::connect(Scripted { input, at: 0 }, "example.com", &entropy())
+        let trust = Trust {
+            roots: Vec::new(),
+            now: 0,
+        };
+        Tls::connect(Scripted { input, at: 0 }, "example.com", &entropy(), &trust)
     }
 
     #[test]
@@ -540,5 +611,64 @@ mod tests {
         ] {
             assert!(connect_to(input).is_err());
         }
+    }
+
+    #[test]
+    fn server_proves_it_owns_its_certificate() {
+        let root = unhex(
+            "3082016c30820113a0030201020214549ac69c9e1aed9e6a18573c036350b96dde26f9300a06082a8648ce3d040302300c310a300806035504030c0172301e170d3236303130313030303030305a170d3336303130313030303030305a300c310a300806035504030c01723059301306072a8648ce3d020106082a8648ce3d03010703420004b5c554b1283d0095416d1a0254321d92cc7b6d515ffad4ce3f7877d9eeb6ffd9e878181b5e91291c833626f4a00bedc92f4ea191cc97bab617dc942979096d84a3533051301d0603551d0e04160414bdfef67a4a9973fda98412190963a2cd148d8920301f0603551d23041830168014bdfef67a4a9973fda98412190963a2cd148d8920300f0603551d130101ff040530030101ff300a06082a8648ce3d04030203470030440220546a3da878d090a2a01b394e74d9a99701d401b058ae276e09908c98dedb321602200283a74d2b7dc324b17f3747fcdb82e4b90d477fea2d26a17e1b4b3632613a7c",
+        );
+        let leaf = unhex(
+            "308201753082011aa00302010202146927385de4cc5aed186fa7227c7f4f60317bb81e300a06082a8648ce3d040302300c310a300806035504030c0172301e170d3236303130313030303030305a170d3336303130313030303030305a300c310a300806035504030c016c3059301306072a8648ce3d020106082a8648ce3d0301070342000472ab08032f5a48a19cebb9fc6645b8b7d38675e3cb9efec5abfc8aefe6a43fe562e7b113161d5d98675ca1db3fb52843388c0d5c40867800739f59da321e0e43a35a305830160603551d11040f300d820b6578616d706c652e636f6d301d0603551d0e0416041428da509b2e2fbf3dd3bf1b06422f069ba76fdf7a301f0603551d23041830168014bdfef67a4a9973fda98412190963a2cd148d8920300a06082a8648ce3d0403020349003046022100d1e85775d51756f43acd20d53390145b5daece5fda9e052b91be3fe0d51ee60c022100bf1a0cc41d50c19e96c5de64a5aa6eaa46a170c730dd298be66c62de5841dee5",
+        );
+        let signature = unhex(
+            "30440220617f0410e1c91f7cdd431953a90bb2f203b9dd3bf5dc3fe6643faace89482906022029e79b9d6ffda7d71bc495f86c9755f7cd092f27717c4aa119c41192294b1d33",
+        );
+        let mut entry = prefixed(3, &leaf);
+        entry.extend_from_slice(&[0, 0]);
+        let mut body = vec![0];
+        body.extend_from_slice(&prefixed(3, &entry));
+        let mut certificates = vec![11];
+        certificates.extend_from_slice(&prefixed(3, &body));
+        let proof = |scheme: [u8; 2], signature: &[u8]| {
+            let mut body = scheme.to_vec();
+            body.extend_from_slice(&prefixed(2, signature));
+            let mut message = vec![15];
+            message.extend_from_slice(&prefixed(3, &body));
+            message
+        };
+        let good = proof([4, 3], &signature);
+        let trust = Trust {
+            roots: vec![root],
+            now: 1_797_627_600,
+        };
+        let host = "example.com";
+        assert!(authenticate(&certificates, &good, &[7; 32], host, &trust).is_ok());
+
+        assert!(authenticate(&certificates, &good, &[8; 32], host, &trust).is_err());
+        assert!(authenticate(&certificates, &good, &[7; 32], "example.org", &trust).is_err());
+        for scheme in [[5, 3], [8, 4], [4, 1], [0, 0]] {
+            let wrong = proof(scheme, &signature);
+            assert!(authenticate(&certificates, &wrong, &[7; 32], host, &trust).is_err());
+        }
+        for i in 4..good.len() {
+            let mut changed = good.clone();
+            changed[i] ^= 1;
+            assert!(authenticate(&certificates, &changed, &[7; 32], host, &trust).is_err());
+        }
+        for i in 4..certificates.len() - 2 {
+            let mut changed = certificates.clone();
+            changed[i] ^= 1;
+            assert!(authenticate(&changed, &good, &[7; 32], host, &trust).is_err());
+        }
+        for length in 4..certificates.len() {
+            let short = &certificates[..length];
+            assert!(authenticate(short, &good, &[7; 32], host, &trust).is_err());
+        }
+        let nobody = Trust {
+            roots: Vec::new(),
+            now: trust.now,
+        };
+        assert!(authenticate(&certificates, &good, &[7; 32], host, &nobody).is_err());
     }
 }

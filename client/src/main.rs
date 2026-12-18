@@ -1,12 +1,20 @@
+mod bignum;
 mod chacha20;
 mod chacha20poly1305;
+mod der;
+mod ecdsa;
+mod hash;
 mod hkdf;
 mod hmac;
 mod http;
 mod poly1305;
+mod roots;
+mod rsa;
 mod sha256;
+mod sha512;
 mod tls;
 mod x25519;
+mod x509;
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -46,6 +54,7 @@ fn save(path: &str, body: &[u8]) -> std::io::Result<()> {
 
 fn fetch(url: &str) -> Result<(String, Response), String> {
     let (host, port, path) = split_url(url).ok_or("not a plain https URL")?;
+    let trust = roots::load()?;
     let entropy = Entropy {
         random: random()?,
         session: random()?,
@@ -81,7 +90,7 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
         .map_err(|e| format!("{e}"))?;
     stream.set_nodelay(true).map_err(|e| format!("{e}"))?;
 
-    let mut tls = Tls::connect(stream, host, &entropy).map_err(|e| format!("TLS: {e}"))?;
+    let mut tls = Tls::connect(stream, host, &entropy, &trust).map_err(|e| format!("TLS: {e}"))?;
     let secured = Instant::now();
     tls.write(http::request(host, path).as_bytes())
         .map_err(|e| format!("send: {e}"))?;
@@ -162,6 +171,14 @@ mod testing {
         let mut out = [0u8; 32];
         for i in 0..32usize {
             out[i] = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+
+    pub fn unhex(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..text.len() / 2 {
+            out.push(u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap());
         }
         out
     }
