@@ -15,3 +15,8 @@ Private spike: can [Rattle](https://github.com/anthropics/rattle) carry a webcla
 1. Baseline: time DNS, TCP connect, TLS handshake and first byte for a URL list, from a plain C/Rust client on the same host.
 2. Rattle TCP + HTTP/1.1 over a socket, TLS through FFI (BoringSSL or rustls), same timings.
 3. Replace TLS pieces in Rattle one at a time, starting with the record layer.
+
+## Lab machine
+
+- Linux x86-64 VM (16 vCPU, 64 GB RAM, Ubuntu 24.04).
+- Toolchain: `~/rattle`, bootstrap log in `~/setup.log`, compiler lands in `~/rattle/rattle/build/rattle`.
