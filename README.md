@@ -49,25 +49,29 @@ Loading the system CA store costs the client about 18 ms, but curl does it while
 
 On the lab machine, `client/build.sh OUTPUT` builds it with Rattle, without proofs. `RATTLE` picks another compiler, such as `build/stage2/rattle`.
 
-**It does not check certificates.** The connection is encrypted, but anyone able to intercept it could pose as the site. Use it for measurements on public pages only.
+It checks certificates against the system's trusted authorities (or `SSL_CERT_FILE`): signatures up to a root, dates, usage, the site's name, and that the server owns the key. `client/test_certificates.sh CLIENT` runs it against servers with good and bad certificates.
+
+**It is still an experiment, with known gaps:** no revocation checks (CRL, OCSP), no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
 - Offers only TLS 1.3 with X25519 and ChaCha20-Poly1305. No HelloRetryRequest, resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
+- `rsa`, `ecdsa`: 6,626 Wycheproof cases. The only two differences are PSS signatures with a 32-byte salt in a file for empty salts; TLS requires that salt.
+- `x509`: 5,330 server cases of x509-limbo. It accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
 - `tls`: key schedule checked against the RFC 8448 trace.
 
-## First results (2026-12-18, Linux x86-64, client built by rustc)
+## Results (2026-12-18, Linux x86-64, client built by rustc)
 
-`bench/compare.sh` takes turns between curl, curl without certificate checks (`-k`, the fair comparison, since the client checks none) and the client. 10 runs each, medians in ms, full data in `bench/rustc.csv`. All 80 client requests succeeded.
+`bench/compare.sh` takes turns between curl, curl without certificate checks (`-k`) and the client. 10 runs each, medians in ms, full data in `bench/checked.csv`. All 80 client requests succeeded. `bench/rustc.csv` is the same comparison from before the client checked certificates.
 
 | site | tls curl | tls curl -k | tls client | total curl | total curl -k | total client |
 |---|---|---|---|---|---|---|
-| example.com | 21.1 | 14.4 | 10.8 | 46.9 | 39.2 | 34.7 |
-| www.cloudflare.com | 20.1 | 13.0 | 10.3 | 98.5 | 87.0 | 88.7 |
-| github.com | 42.4 | 41.5 | 38.7 | 313.0 | 311.5 | 310.0 |
-| en.wikipedia.org | 40.8 | 38.2 | 35.2 | 341.4 | 338.6 | 333.6 |
-| www.google.com | 19.5 | 3.8 | 1.1 | 57.5 | 43.9 | 39.5 |
-| news.ycombinator.com | 177.8 | 179.4 | 171.2 | 722.6 | 715.7 | 686.4 |
-| www.rust-lang.org | 19.6 | 6.7 | 4.5 | 27.2 | 13.8 | 11.5 |
-| httpbin.org | 109.8 | 107.4 | 103.5 | 320.2 | 317.3 | 311.8 |
+| example.com | 21.1 | 13.6 | 15.9 | 45.1 | 37.4 | 39.7 |
+| www.cloudflare.com | 20.0 | 13.1 | 13.9 | 97.2 | 87.6 | 92.3 |
+| github.com | 42.3 | 41.4 | 41.5 | 313.6 | 311.7 | 312.1 |
+| en.wikipedia.org | 40.4 | 38.1 | 40.1 | 338.0 | 334.5 | 337.5 |
+| www.google.com | 19.5 | 3.9 | 4.2 | 57.8 | 42.7 | 43.3 |
+| news.ycombinator.com | 177.7 | 179.0 | 176.6 | 716.5 | 712.5 | 701.9 |
+| www.rust-lang.org | 19.6 | 6.9 | 8.6 | 26.8 | 13.9 | 15.0 |
+| httpbin.org | 109.2 | 106.2 | 108.8 | 318.8 | 314.1 | 317.4 |
 
-This is not a Rattle result yet: the compiler is still building.
+The client reads the authorities' file before it starts the clock, which curl does inside its handshake. This is not a Rattle result yet: the compiler is still building.

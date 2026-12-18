@@ -3,7 +3,7 @@ set -euo pipefail
 client=$(realpath "${1:?usage: test_certificates.sh CLIENT}")
 work=$(mktemp -d)
 servers=()
-trap 'kill "${servers[@]}" 2>/dev/null || true; rm -rf "$work"' EXIT
+trap 'kill ${servers[@]+"${servers[@]}"} 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
 echo hello > page
 failures=0
@@ -28,6 +28,19 @@ make() {
   else
     openssl x509 -req -in "$name.csr" -CA "$issuer.pem" -CAkey "$issuer.key" -extfile "$name.ext" -out "$name.pem" "$@" 2>/dev/null
   fi
+}
+
+make_dated() {
+  local name=$1 issuer=$2 extensions=$3
+  key "$name" P-256
+  printf '%b' "$extensions" > "$name.ext"
+  openssl req -new -key "$name.key" -subj "/CN=$name" -out "$name.csr"
+  : > index.txt
+  openssl rand -hex 8 > serial.txt
+  printf '[ca]\ndefault_ca=d\n[d]\ndatabase=index.txt\nserial=serial.txt\nnew_certs_dir=.\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n' > ca.conf
+  openssl ca -batch -notext -config ca.conf -cert "$issuer.pem" -keyfile "$issuer.key" \
+    -in "$name.csr" -extfile "$name.ext" -startdate "$4" -enddate "$5" -out "$name.pem" 2> "$name.log" ||
+    { cat "$name.log" >&2; exit 1; }
 }
 
 try() {
@@ -61,14 +74,14 @@ make middle root P-384 "$ca" -days 30
 make middle_rsa root rsa "$ca" -days 30
 make short root P-256 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n' -days 30
 make below_short short P-256 "$ca" -days 30
-make old_middle root P-256 "$ca" -not_before 20200101000000Z -not_after 20210101000000Z
+make_dated old_middle root "$ca" 20200101000000Z 20210101000000Z
 make constrained root P-256 "${ca}nameConstraints=critical,permitted;DNS:example.com\n" -days 30
 make p256 middle P-256 "$site" -days 5
 make p384 middle_rsa P-384 "$site" -days 5
 make rsa middle_rsa rsa "$site" -days 5 -sha512
 make direct root P-256 "$site" -days 5
-make expired middle P-256 "$site" -not_before 20200101000000Z -not_after 20210101000000Z
-make future middle P-256 "$site" -not_before 20400101000000Z -not_after 20410101000000Z
+make_dated expired middle "$site" 20200101000000Z 20210101000000Z
+make_dated future middle "$site" 20400101000000Z 20410101000000Z
 make elsewhere middle P-256 "${site/localhost/example.com}" -days 5
 make nameless middle P-256 "${site%subject*}" -days 5
 make client_only middle P-256 "${site/serverAuth/clientAuth}" -days 5
