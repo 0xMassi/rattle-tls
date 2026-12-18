@@ -32,8 +32,16 @@ Private spike: can [Rattle](https://github.com/anthropics/rattle) carry a webcla
 | github.com | 1.8 | 38.2 | 42.3 | 40.5 | 312.2 |
 | en.wikipedia.org | 0.7 | 35.0 | 40.7 | 45.6 | 339.4 |
 | www.google.com | 0.7 | 0.6 | 19.5 | 41.2 | 62.9 |
-| news.ycombinator.com | 7.6 | 170.6 | 176.5 | 343.6 | 716.9 |
+| news.ycombinator.com (9 of 10 succeeded) | 14.2 | 171.8 | 177.5 | 343.7 | 708.6 |
 | www.rust-lang.org (301) | 0.8 | 2.6 | 19.6 | 3.4 | 26.6 |
 | httpbin.org | 0.7 | 104.6 | 109.4 | 104.8 | 320.4 |
 
-Google sits 0.6 ms away yet its handshake takes 19.5 ms, and loading the system CA store alone takes 17.8 ms here. So about 18 ms of every curl handshake is the client loading trust anchors, not the network. A Rattle client that loads its roots once will look faster for that reason alone: compare the handshake minus the RTT.
+Loading the system CA store costs the client about 18 ms, but curl does it while it waits for the server's reply, so it only shows on servers closer than that. Measured over 10 connections each, full store against a file with a few roots: google.com (0.6 ms away) drops from 19.3 to 5.2 ms, github.com (38 ms away) stays at 42.2 against 42.1. Compare a Rattle client with curl on the few-roots setup, or on servers more than 20 ms away.
+
+## Crypto
+
+`crypto/` holds the TLS primitives as `.rs` files, which Rattle reads in its Rust dialect and rustc can test before the Rattle compiler is built:
+
+    rustc --edition 2024 --test -O -C overflow-checks=on crypto/src/lib.rs -o /tmp/crypto && /tmp/crypto
+
+- `sha256`: passes under rustc. Not yet compiled or proved by Rattle. The proofs will cover memory safety; a functional contract needs a move to `.rt`.
