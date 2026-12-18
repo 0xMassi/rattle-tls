@@ -47,5 +47,6 @@ Loading the system CA store costs the client about 18 ms, but curl does it while
 - `sha256`: checked against NIST messages and Python's hashlib.
 - `hmac`: HMAC-SHA256, checked against RFC 4231.
 - `hkdf`: extract and expand, checked against RFC 5869. TLS 1.3's `Expand-Label` goes on top.
+- `chacha20`, `poly1305`, `chacha20poly1305`: checked against RFC 8439, OpenSSL (every length to 200) and, for Poly1305, 25,000 random cases against big-number arithmetic. `open` checks the tag before it decrypts.
 
 None of these has been compiled or proved by Rattle yet. The proofs will cover memory safety; functional contracts need a move to `.rt`.
