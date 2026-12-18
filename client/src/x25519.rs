@@ -195,15 +195,7 @@ fn invert(element: &[u64; 5]) -> [u64; 5] {
 mod tests {
     use super::{pack, public_key, scale, shared_secret, unpack};
     use crate::sha256::{Sha256, digest};
-    use crate::testing::hex;
-
-    fn bytes(text: &str) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for i in 0..32usize {
-            out[i] = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap();
-        }
-        out
-    }
+    use crate::testing::{bytes, hex};
 
     #[test]
     fn rfc_7748_vectors() {

@@ -84,10 +84,13 @@ impl Poly1305 {
     }
 }
 
-pub fn equal(left: &[u8; 16], right: &[u8; 16]) -> bool {
+pub fn equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
     let mut difference = 0;
     let mut i = 0;
-    while i < 16 {
+    while i < left.len() {
         difference |= left[i] ^ right[i];
         i += 1;
     }
@@ -225,5 +228,6 @@ mod tests {
             assert!(!equal(&[7; 16], &other));
         }
         assert!(equal(&[7; 16], &[7; 16]));
+        assert!(!equal(&[7; 16], &[7; 15]));
     }
 }
