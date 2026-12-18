@@ -4,11 +4,15 @@ use crate::x509::Trust;
 
 const FILES: [&str; 2] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"];
 
-pub fn load() -> Result<Trust, String> {
-    let now = SystemTime::now()
+pub fn now() -> Result<i64, String> {
+    let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| String::from("the clock is before 1970"))?
-        .as_secs() as i64;
+        .map_err(|_| String::from("the clock is before 1970"))?;
+    Ok(since.as_secs() as i64)
+}
+
+pub fn load() -> Result<Trust, String> {
+    let now = now()?;
     if let Ok(path) = std::env::var("SSL_CERT_FILE") {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         return Ok(Trust {

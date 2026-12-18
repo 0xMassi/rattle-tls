@@ -109,7 +109,7 @@ fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), 
     let (mut tls, identity) =
         Tls::connect(stream, host, &entropy, trust).map_err(|e| format!("TLS: {e}"))?;
     let secured = Instant::now();
-    revocation::check(&identity.links, identity.staple.as_deref(), trust.now)
+    revocation::check(&identity.links, identity.staple.as_deref(), roots::now()?)
         .map_err(|e| format!("revocation: {e}"))?;
     let checked = Instant::now();
     let authority = if port == 443 {

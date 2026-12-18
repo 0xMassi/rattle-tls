@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::der::{Der, INTEGER, OBJECT, OCTET_STRING, SEQUENCE, wrap};
 use crate::http;
+use crate::roots;
 use crate::sha1;
 use crate::sha256;
 use crate::x509::{Link, key_bits, parse, read_extension, read_signed, read_time, read_uris};
@@ -90,7 +91,9 @@ fn obtain(
             }
         }
     }
-    let fresh = match http::download(url, question).or_else(|_| http::download(url, question)) {
+    let answer = http::download(url, question).or_else(|_| http::download(url, question));
+    let now = roots::now()?;
+    let fresh = match answer {
         Ok(bytes) => judge(&bytes, question, link, now)
             .map(|status| (status, bytes))
             .map_err(String::from),
