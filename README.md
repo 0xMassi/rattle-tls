@@ -55,11 +55,14 @@ It also refuses revoked certificates. For each certificate below the root it tak
 
 **It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
+- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes, no unpacking of compressed bodies.
 - Offers only TLS 1.3 with X25519 and ChaCha20-Poly1305. No HelloRetryRequest, resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
 - `rsa`, `ecdsa`: 6,626 Wycheproof cases. The only two differences are PSS signatures with a 32-byte salt in a file for empty salts; TLS requires that salt.
 - `x509`: 5,330 server cases of x509-limbo. The chain check alone accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
 - `revocation`: the 22 x509-limbo cases with CRLs. It accepts 2 that the suite refuses, both formal: a list without its number, and a list that names another certificate twice. Signed answers (OCSP) have no such suite; they are covered by `test_certificates.sh` and unit tests.
+- `hpack`: the RFC 7541 response examples and 43,875 header blocks from the public hpack-test-case corpus, none wrong. 3,267 more assume a table larger than the client allows.
+- `http2`: unit tests with scripted and damaged frames, plus nine live cases against Node's server, one of them a 20 MB body that arrives identical.
 - `tls`: key schedule checked against the RFC 8448 trace.
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
@@ -98,15 +101,32 @@ One of the 80 first-time runs failed: a server of Let's Encrypt accepted the con
 
 The largest list seen is 10 MB (DigiCert Global G2 TLS CA1, used by adidas, linkedin and instagram). Only instagram.com makes the client download it, because the other two staple an answer.
 
+### HTTP/2
+
+Medians of total time in ms, 10 runs each, compiler build paused, evidence kept. The HTTP/1.1 columns come from `bench/revocation.csv`, measured half an hour earlier; the HTTP/2 ones from `bench/http2.csv`, where curl offers HTTP/2 as well. All 160 client requests succeeded.
+
+| site | curl, 1.1 | client, 1.1 | curl, 2 | client, 2 |
+|---|---|---|---|---|
+| example.com | 43.4 | 43.1 | 44.8 | 43.2 |
+| www.cloudflare.com | 96.6 | 96.7 | 97.1 | 94.2 |
+| github.com | 312.6 | 314.4 | 312.2 | 313.2 |
+| en.wikipedia.org | 339.0 | 337.7 | 344.0 | 337.2 |
+| www.google.com | 56.5 | 45.5 | 58.5 | 46.8 |
+| news.ycombinator.com | 704.1 | 714.5 | 704.1 | 741.1 |
+| www.rust-lang.org | 26.3 | 21.6 | 26.2 | 21.9 |
+| httpbin.org | 319.4 | 324.1 | 319.6 | 323.0 |
+
+A single request gains nothing from HTTP/2, whose advantage is many requests on one connection.
+
 ## Sites that judge the client (2026-12-18)
 
-`bench/hard.sh WEBCLAW OUT` asks 18 sites with five clients, two rounds each, from the lab machine's datacenter address. "Dressed" means Chrome's headers on top of the client's own TLS. webclaw 0.7.11 also copies a browser's TLS and HTTP/2. Full data in `bench/hard.csv`; the client follows no redirects, so nike.com was also asked at its final address.
+`bench/hard.sh WEBCLAW OUT` asks 18 sites with five clients, two rounds each, from the lab machine's datacenter address. "Dressed" means Chrome's headers on top of the client's own TLS. webclaw 0.7.11 also copies a browser's TLS and HTTP/2. This table is from before the client spoke HTTP/2, full data in `bench/hard.csv`. The client follows no redirects, so nike.com was also asked at its final address.
 
 | site | client, dressed | webclaw | what decides |
 |---|---|---|---|
 | nike, walmart, leboncoin, crunchbase, linkedin, instagram | page | page | nothing about TLS; leboncoin wants browser headers |
 | chatgpt | page | page 1 of 2 | curl dressed as Chrome is refused 4 of 4, over HTTP/1.1 and HTTP/2, yet gets the page under its own name |
-| zalando, bestbuy | no answer | page | HTTP/2: the same curl gets the page over HTTP/2 and not over HTTP/1.1 |
+| zalando, bestbuy | no answer | page | HTTP/2 and the TLS hello, see below |
 | zillow | no handshake | page | it accepts neither ChaCha20 nor X25519, the only two the client offers |
 | amazon | "continue shopping" page | page | claiming to be Chrome without its TLS: with honest headers, curl and the client both get the page, though gzipped without asking, which the client cannot unpack |
 | ticketmaster, adidas, g2, indeed, etsy, reuters, glassdoor | refused | refused | see below |
@@ -120,6 +140,18 @@ The last seven were asked once more from a home connection, with the same two cl
 | glassdoor | redirect, not followed | page | the address; the client is undecided |
 | adidas, g2, etsy, reuters | refused | refused | unknown: neither the address nor copying a browser's TLS was enough |
 
-From the datacenter the client reaches 7 of 18 sites and webclaw 11, counting chatgpt. To close that gap it needs, in this order: HTTP/2 (2 sites), AES-128-GCM with P-256 (1), then a browser's fingerprint (indeed from a home connection, and amazon if it keeps Chrome's headers). A half disguise can be worse than none: amazon and chatgpt served clients that gave their own name and turned away the same curl dressed as Chrome.
+### With HTTP/2
+
+Same script, full data in `bench/hard-http2.csv`. HTTP/2 opened no new site. zalando and bestbuy refuse the client over HTTP/2 as well, though curl with the same headers gets in. Their reason is the TLS hello: taken in turns, three times each, curl as installed always gets the page, and the same curl limited to X25519 never does. Limiting it to TLS 1.3 fails too.
+
+leboncoin, which served every dressed client in the first run, refused all of them in this one, webclaw included, so it probably turned on the address.
+
+In this run the client, dressed, reaches 6 of 18 sites from the datacenter and webclaw 10. What would close the gap:
+
+- a hello that looks like a common client's, for zalando and bestbuy. That means offering more than ChaCha20 and X25519, and being able to use what is offered;
+- AES-128-GCM with P-256, for zillow;
+- a browser's whole fingerprint for indeed from a home connection, and for amazon with Chrome's headers.
+
+A half disguise can be worse than none: amazon and chatgpt served clients that gave their own name and turned away the same curl dressed as Chrome.
 
 One or two requests per site show what happened that evening, not a success rate.
