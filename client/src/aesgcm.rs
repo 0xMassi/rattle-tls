@@ -1,21 +1,21 @@
-use crate::aes128::Aes128;
+use crate::aes::Aes;
 use crate::chacha20poly1305::BadTag;
 use crate::poly1305::equal;
 
-pub fn seal(key: &[u8; 16], nonce: &[u8; 12], extra: &[u8], data: &mut [u8]) -> [u8; 16] {
-    let cipher = Aes128::new(key);
+pub fn seal(key: &[u8], nonce: &[u8; 12], extra: &[u8], data: &mut [u8]) -> [u8; 16] {
+    let cipher = Aes::new(key);
     apply(&cipher, nonce, data);
     tag(&cipher, nonce, extra, data)
 }
 
 pub fn open(
-    key: &[u8; 16],
+    key: &[u8],
     nonce: &[u8; 12],
     extra: &[u8],
     data: &mut [u8],
     expected: &[u8; 16],
 ) -> Result<(), BadTag> {
-    let cipher = Aes128::new(key);
+    let cipher = Aes::new(key);
     if !equal(&tag(&cipher, nonce, extra, data), expected) {
         return Err(BadTag);
     }
@@ -33,7 +33,7 @@ fn counters(nonce: &[u8; 12], first: u32) -> [u8; 64] {
     out
 }
 
-fn apply(cipher: &Aes128, nonce: &[u8; 12], data: &mut [u8]) {
+fn apply(cipher: &Aes, nonce: &[u8; 12], data: &mut [u8]) {
     let mut counter = 2u32;
     for part in data.chunks_mut(64) {
         let stream = cipher.encrypt(&counters(nonce, counter));
@@ -44,7 +44,7 @@ fn apply(cipher: &Aes128, nonce: &[u8; 12], data: &mut [u8]) {
     }
 }
 
-fn tag(cipher: &Aes128, nonce: &[u8; 12], extra: &[u8], sealed: &[u8]) -> [u8; 16] {
+fn tag(cipher: &Aes, nonce: &[u8; 12], extra: &[u8], sealed: &[u8]) -> [u8; 16] {
     let mut input = [0u8; 64];
     input[16..].copy_from_slice(&counters(nonce, 1)[..48]);
     let blocks = cipher.encrypt(&input);
@@ -181,11 +181,19 @@ mod tests {
         assert_eq!(hex(&tag), "5bc94fbc3221a5db94fae95ae7121a47");
         assert!(open(&key, &nonce, &extra, &mut data, &tag).is_ok());
         assert_eq!(data, plain);
+
+        let key = [&key[..], &key[..]].concat();
+        let tag = seal(&key, &nonce, &extra, &mut data);
+        assert_eq!(
+            hex(&data),
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+        );
+        assert_eq!(hex(&tag), "76fc6ece0f4e1768cddf8853bb2d551b");
     }
 
     #[test]
     fn changes_are_noticed() {
-        let key = [7u8; 16];
+        let key = [7u8; 32];
         let nonce = [9u8; 12];
         for length in 0..130 {
             let plain = counting(3, length);

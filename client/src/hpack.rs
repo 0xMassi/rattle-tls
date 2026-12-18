@@ -247,21 +247,83 @@ fn number(rest: &mut &[u8], width: u32) -> Option<usize> {
 }
 
 pub fn encode(name: &str, value: &str) -> Vec<u8> {
-    let mut out = vec![0];
-    for text in [name, value] {
-        write_number(text.len(), &mut out);
+    let mut index = 0;
+    for i in 0..STATIC.len() {
+        if STATIC[i] == (name, value) {
+            let mut out = Vec::new();
+            write_number(0x80, 7, i + 1, &mut out);
+            return out;
+        }
+        if index == 0 && STATIC[i].0 == name {
+            index = i + 1;
+        }
+    }
+    let mut out = Vec::new();
+    if name == ":path" {
+        write_number(0, 4, index, &mut out);
+    } else {
+        write_number(0x40, 6, index, &mut out);
+    }
+    if index == 0 {
+        write_text(name, &mut out);
+    }
+    write_text(value, &mut out);
+    out
+}
+
+fn write_text(text: &str, out: &mut Vec<u8>) {
+    let packed = pack(text.as_bytes());
+    if packed.len() < text.len() {
+        write_number(0x80, 7, packed.len(), out);
+        out.extend_from_slice(&packed);
+    } else {
+        write_number(0, 7, text.len(), out);
         out.extend_from_slice(text.as_bytes());
+    }
+}
+
+fn pack(text: &[u8]) -> Vec<u8> {
+    let mut counts = [0u32; 31];
+    for length in LENGTHS {
+        counts[length as usize] += 1;
+    }
+    let mut next = [0u32; 31];
+    for length in 1..31usize {
+        next[length] = (next[length - 1] + counts[length - 1]) << 1;
+    }
+    let mut codes = [0u32; 257];
+    for symbol in 0..257usize {
+        let length = LENGTHS[symbol] as usize;
+        codes[symbol] = next[length];
+        next[length] += 1;
+    }
+
+    let mut out = Vec::new();
+    let mut held = 0u64;
+    let mut count = 0;
+    for byte in text {
+        let length = LENGTHS[*byte as usize];
+        held = held << length | codes[*byte as usize] as u64;
+        count += length;
+        while count >= 8 {
+            count -= 8;
+            out.push((held >> count) as u8);
+        }
+    }
+    if count > 0 {
+        out.push((held << (8 - count)) as u8 | 0xff >> count);
     }
     out
 }
 
-fn write_number(value: usize, out: &mut Vec<u8>) {
-    if value < 127 {
-        out.push(value as u8);
+fn write_number(flags: u8, width: u32, value: usize, out: &mut Vec<u8>) {
+    let most = (1usize << width) - 1;
+    if value < most {
+        out.push(flags | value as u8);
         return;
     }
-    out.push(127);
-    let mut left = value - 127;
+    out.push(flags | most as u8);
+    let mut left = value - most;
     while left >= 128 {
         out.push((left % 128) as u8 | 128);
         left /= 128;
@@ -322,6 +384,16 @@ mod tests {
             let value = "x".repeat(length);
             let headers = Decoder::new().decode(&encode("name", &value)).unwrap();
             assert_eq!(headers, [(b"name".to_vec(), value.into_bytes())]);
+        }
+        let every: String = (0..=255u8).map(|byte| byte as char).collect();
+        for (name, value) in [
+            (":path", "/x?y"),
+            (":path", "/"),
+            ("cookie", "a=b"),
+            ("x-all", &every),
+        ] {
+            let headers = Decoder::new().decode(&encode(name, value)).unwrap();
+            assert_eq!(headers, [(name.into(), value.into())]);
         }
     }
 

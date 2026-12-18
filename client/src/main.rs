@@ -1,5 +1,5 @@
-mod aes128;
-mod aes128gcm;
+mod aes;
+mod aesgcm;
 mod bignum;
 mod chacha20;
 mod chacha20poly1305;
@@ -11,6 +11,7 @@ mod hmac;
 mod hpack;
 mod http;
 mod http2;
+mod inflate;
 mod p256;
 mod poly1305;
 mod revocation;
@@ -68,6 +69,7 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
         session: random()?,
         secret: random()?,
         p256_secret: random()?,
+        grease: random()?,
     };
 
     let start = Instant::now();
@@ -87,12 +89,17 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
     revocation::check(&identity.links, identity.staple.as_deref(), trust.now)
         .map_err(|e| format!("revocation: {e}"))?;
     let checked = Instant::now();
+    let authority = if port == 443 {
+        String::from(host)
+    } else {
+        format!("{host}:{port}")
+    };
     let mut exchange = None;
     let request = if identity.speaks_http2 {
         exchange = Some(http2::Exchange::new());
-        http2::request(host, path)?
+        http2::request(&authority, path)?
     } else {
-        http::request(host, path).into_bytes()
+        http::request(&authority, path).into_bytes()
     };
     tls.write(&request).map_err(|e| format!("send: {e}"))?;
 

@@ -1,39 +1,49 @@
-pub struct Aes128 {
-    keys: [[u64; 8]; 11],
+pub struct Aes {
+    keys: [[u64; 8]; 15],
+    rounds: usize,
 }
 
-impl Aes128 {
-    pub fn new(key: &[u8; 16]) -> Aes128 {
-        let mut current = *key;
+impl Aes {
+    pub fn new(key: &[u8]) -> Aes {
+        assert!(key.len() == 16 || key.len() == 32);
+        let width = key.len() / 16;
+        let rounds = 6 + key.len() / 4;
+        let mut flat = [0u8; 240];
+        flat[..key.len()].copy_from_slice(key);
         let mut constant = 1u8;
-        let mut keys = [[0u64; 8]; 11];
-        for round in 0..11usize {
-            keys[round] = slice(&repeat(&current));
+        for round in width..rounds + 1 {
+            let at = 16 * round;
+            let turn = if round % width == 0 { 1 } else { 0 };
             let mut last = [0u8; 64];
             for i in 0..4usize {
-                last[i] = current[12 + (i + 1) % 4];
+                last[i] = flat[at - 4 + (i + turn) % 4];
             }
             let mut planes = slice(&last);
             substitute(&mut planes);
-            let replaced = join(&planes);
-            for i in 0..16usize {
-                current[i] ^= if i < 4 { replaced[i] } else { current[i - 4] };
-                if i == 0 {
-                    current[0] ^= constant;
-                }
+            let mut replaced = join(&planes);
+            if turn == 1 {
+                replaced[0] ^= constant;
+                constant = (constant << 1) ^ ((constant >> 7) * 0x1b);
             }
-            constant = (constant << 1) ^ ((constant >> 7) * 0x1b);
+            for i in 0..16usize {
+                let left = if i < 4 { replaced[i] } else { flat[at + i - 4] };
+                flat[at + i] = flat[at - key.len() + i] ^ left;
+            }
         }
-        Aes128 { keys }
+        let mut keys = [[0u64; 8]; 15];
+        for round in 0..rounds + 1 {
+            keys[round] = slice(&repeat(&flat[16 * round..16 * round + 16]));
+        }
+        Aes { keys, rounds }
     }
 
     pub fn encrypt(&self, blocks: &[u8; 64]) -> [u8; 64] {
         let mut planes = slice(blocks);
         add(&mut planes, &self.keys[0]);
-        for round in 1..11usize {
+        for round in 1..self.rounds + 1 {
             substitute(&mut planes);
             shift_rows(&mut planes);
-            if round < 10 {
+            if round < self.rounds {
                 mix_columns(&mut planes);
             }
             add(&mut planes, &self.keys[round]);
@@ -42,7 +52,7 @@ impl Aes128 {
     }
 }
 
-fn repeat(block: &[u8; 16]) -> [u8; 64] {
+fn repeat(block: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
     for i in 0..64usize {
         out[i] = block[i % 16];
@@ -250,7 +260,7 @@ fn substitute(planes: &mut [u64; 8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Aes128, join, slice, substitute};
+    use super::{Aes, join, slice, substitute};
     use crate::testing::{hex, unhex};
 
     #[test]
@@ -291,14 +301,19 @@ mod tests {
         let mut blocks = [0u8; 64];
         blocks.copy_from_slice(&unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"));
         assert_eq!(
-            hex(&Aes128::new(&key).encrypt(&blocks)),
+            hex(&Aes::new(&key).encrypt(&blocks)),
             "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf43b1cd7f598ece23881b00e3ed0306887b0c785e27e8ad3f8223207104725dd4"
         );
         key.copy_from_slice(&unhex("000102030405060708090a0b0c0d0e0f"));
         blocks[..16].copy_from_slice(&unhex("00112233445566778899aabbccddeeff"));
         assert_eq!(
-            hex(&Aes128::new(&key).encrypt(&blocks)[..16]),
+            hex(&Aes::new(&key).encrypt(&blocks)[..16]),
             "69c4e0d86a7b0430d8cdb78070b4c55a"
+        );
+        let key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        assert_eq!(
+            hex(&Aes::new(&key).encrypt(&blocks)[..16]),
+            "8ea2b7ca516745bfeafc49904b496089"
         );
     }
 }

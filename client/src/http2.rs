@@ -1,5 +1,6 @@
 use crate::hpack::{Decoder, encode};
 use crate::http::{HEADERS, MAX_BODY, Response};
+use crate::inflate::unpack;
 
 const DATA: u8 = 0;
 const HEADERS_FRAME: u8 = 1;
@@ -8,6 +9,7 @@ const SETTINGS: u8 = 4;
 const PUSH: u8 = 5;
 const PING: u8 = 6;
 const GO_AWAY: u8 = 7;
+const WINDOW_UPDATE: u8 = 8;
 const CONTINUATION: u8 = 9;
 
 const END_STREAM: u8 = 1;
@@ -18,17 +20,18 @@ const PRIORITY: u8 = 32;
 
 const MAX_FRAME: usize = 1 << 14;
 const MAX_BLOCK: usize = 1 << 18;
-const WINDOW: u32 = 1 << 30;
-const FIRST_WINDOW: u32 = 65535;
+const STREAM_WINDOW: u32 = 1 << 21;
+const WINDOW_GROWTH: u32 = 10_420_225;
 
 pub fn request(host: &str, path: &str) -> Result<Vec<u8>, &'static str> {
     let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    let mut settings = vec![0, 2, 0, 0, 0, 0, 0, 4];
-    settings.extend_from_slice(&WINDOW.to_be_bytes());
+    let mut settings = vec![0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 4];
+    settings.extend_from_slice(&STREAM_WINDOW.to_be_bytes());
+    settings.extend_from_slice(&[0, 9, 0, 0, 0, 1]);
     write_frame(SETTINGS, 0, 0, &settings, &mut out);
-    write_frame(8, 0, 0, &(WINDOW - FIRST_WINDOW).to_be_bytes(), &mut out);
+    write_frame(WINDOW_UPDATE, 0, 0, &WINDOW_GROWTH.to_be_bytes(), &mut out);
 
-    let mut block = Vec::new();
+    let mut block = vec![0, 0, 0, 0, 255];
     for (name, value) in [
         (":method", "GET"),
         (":scheme", "https"),
@@ -43,7 +46,8 @@ pub fn request(host: &str, path: &str) -> Result<Vec<u8>, &'static str> {
     if block.len() > MAX_FRAME {
         return Err("URL too long");
     }
-    write_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, &block, &mut out);
+    let flags = END_STREAM | END_HEADERS | PRIORITY;
+    write_frame(HEADERS_FRAME, flags, 1, &block, &mut out);
     Ok(out)
 }
 
@@ -62,6 +66,8 @@ pub struct Exchange {
     block: Option<(Vec<u8>, bool)>,
     status: Option<u16>,
     length: Option<usize>,
+    encoding: String,
+    unreported: usize,
     body: Vec<u8>,
 }
 
@@ -75,6 +81,8 @@ impl Exchange {
             block: None,
             status: None,
             length: None,
+            encoding: String::new(),
+            unreported: 0,
             body: Vec::new(),
         }
     }
@@ -145,7 +153,15 @@ impl Exchange {
                 if self.body.len() > MAX_BODY {
                     return Err("response too long");
                 }
-                Ok(flags & END_STREAM != 0)
+                let is_last = flags & END_STREAM != 0;
+                self.unreported += body.len();
+                if !is_last && self.unreported >= STREAM_WINDOW as usize / 2 {
+                    let count = (self.unreported as u32).to_be_bytes();
+                    write_frame(WINDOW_UPDATE, 0, 0, &count, reply);
+                    write_frame(WINDOW_UPDATE, 0, 1, &count, reply);
+                    self.unreported = 0;
+                }
+                Ok(is_last)
             }
             HEADERS_FRAME => {
                 let mut block = without_padding(flags, body)?;
@@ -217,6 +233,7 @@ impl Exchange {
         }
         let mut status = None;
         let mut length = None;
+        let mut encoding = String::new();
         for (name, value) in &headers {
             if name == b":status" {
                 let code = match value[..] {
@@ -232,6 +249,8 @@ impl Exchange {
             } else if name == b"content-length" {
                 let text = std::str::from_utf8(value).unwrap_or("");
                 length = Some(text.parse::<usize>().map_err(|_| "bad content length")?);
+            } else if name == b"content-encoding" {
+                encoding = String::from_utf8_lossy(value).to_ascii_lowercase();
             }
         }
         match status {
@@ -246,6 +265,7 @@ impl Exchange {
             Some(code) => {
                 self.status = Some(code);
                 self.length = length;
+                self.encoding = encoding;
                 Ok(is_last)
             }
         }
@@ -256,7 +276,10 @@ impl Exchange {
         let body = std::mem::take(&mut self.body);
         match self.length {
             Some(length) if length != body.len() && status != 304 => Err("response cut short"),
-            _ => Ok(Response { status, body }),
+            _ => {
+                let body = unpack(&self.encoding, body, MAX_BODY)?;
+                Ok(Response { status, body })
+            }
         }
     }
 }
@@ -276,6 +299,7 @@ fn without_padding(flags: u8, body: &[u8]) -> Result<&[u8], &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::hex;
 
     const OK: &[u8] = &[0x88];
 
@@ -304,6 +328,7 @@ mod tests {
         let mut early = encode(":status", "103");
         early.extend_from_slice(&encode("link", "</a.css>"));
         let sized = [OK, &encode("content-length", "5")[..]].concat();
+        let packed = [OK, &encode("content-encoding", "deflate")[..]].concat();
         for (list, body) in [
             (vec![(1, 5, 1, OK)], &b""[..]),
             (
@@ -320,14 +345,18 @@ mod tests {
             ),
             (
                 vec![
-                    (1, 0, 1, &sized[..4]),
-                    (9, 0, 1, &sized[4..9]),
-                    (9, 4, 1, &sized[9..]),
+                    (1, 0, 1, &sized[..1]),
+                    (9, 0, 1, &sized[1..3]),
+                    (9, 4, 1, &sized[3..]),
                     (0, 1, 1, b"hello"),
                 ],
                 b"hello",
             ),
             (vec![(1, 1, 1, &OK[..0]), (9, 4, 1, OK)], b""),
+            (
+                vec![(1, 4, 1, &packed), (0, 1, 1, b"\x01\x02\0\xfd\xffhi")],
+                b"hi",
+            ),
             (
                 vec![
                     (1, 44, 1, &[2, 0, 0, 0, 0, 9, 0x88, 0, 0]),
@@ -383,6 +412,31 @@ mod tests {
             reply,
             b"\0\0\0\x04\x01\0\0\0\0\0\0\x08\x06\x01\0\0\0\x0012345678"
         );
+    }
+
+    #[test]
+    fn windows_reopen_halfway() {
+        let part = [0u8; MAX_FRAME];
+        let mut list = vec![(1, 4, 1, OK)];
+        for _ in 0..64 {
+            list.push((0, 0, 1, &part[..]));
+        }
+        let mut reply = Vec::new();
+        let mut exchange = Exchange::new();
+        exchange.take(&frames(&list[..64]), &mut reply).unwrap();
+        assert_eq!(reply.len(), 9);
+        reply.clear();
+        let mut exchange = Exchange::new();
+        exchange.take(&frames(&list), &mut reply).unwrap();
+        assert_eq!(
+            reply[9..],
+            *b"\0\0\x04\x08\0\0\0\0\0\0\x10\0\0\0\0\x04\x08\0\0\0\0\x01\0\x10\0\0"
+        );
+        let mut more = Vec::new();
+        write_frame(DATA, 0, 1, &part, &mut more);
+        reply.clear();
+        exchange.take(&more, &mut reply).unwrap();
+        assert!(reply.is_empty());
     }
 
     #[test]
@@ -454,10 +508,13 @@ mod tests {
     }
 
     #[test]
-    fn requests_open_the_connection() {
-        let bytes = request("a.b", "/x").unwrap();
-        assert!(bytes.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
-        let long = "/".repeat(MAX_FRAME);
+    fn request_is_the_browsers() {
+        let recorded = "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a000018040000000000000200000000000300000064000400200000000900000001000004080000000000009f00010000fc01250000000100000000ff8287418d2f91d35d055c87a6e36e38267f04062f783f793d31408a4148b4a549275a42a13f8690e4b692d49f7ad8d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e63258700dae15c2da9fd66c7bf467fa5283752a988a4ea7fed4e25b1063d4c05e5da5370e51d8661c036b8570b753b0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f90";
+        assert_eq!(
+            hex(&request("example.com:56623", "/x?y=1").unwrap()),
+            recorded
+        );
+        let long = "!".repeat(MAX_FRAME);
         assert!(request("a.b", &long).is_err());
     }
 }

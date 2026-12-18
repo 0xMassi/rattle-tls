@@ -18,19 +18,7 @@ headers=(
   "Sec-Fetch-Dest: document"
 )
 
-cp -R "$here/../client/src" "$out/dressed-src"
-python3 - "$out/dressed-src/http.rs" "User-Agent: $agent" "${headers[@]}" <<'PY'
-import re, sys
-path, *headers = sys.argv[1:]
-text = open(path).read()
-pairs = "".join('("%s", "%s"),' % tuple(h.split(": ", 1)) for h in headers)
-text, count = re.subn(r"(pub const HEADERS: [^=]*=\s*&\[).*?\];", lambda m: m[1] + pairs + "];", text, flags=re.S)
-assert count == 1
-open(path, "w").write(text)
-PY
-rustc --edition 2024 -O "$here/../client/src/main.rs" -o "$out/plain"
-rustc --edition 2024 -O "$out/dressed-src/main.rs" -o "$out/dressed"
-rm -rf "$out/dressed-src"
+rustc --edition 2024 -O "$here/../client/src/main.rs" -o "$out/client"
 
 dress=(-A "$agent")
 for header in "${headers[@]}"; do dress+=(-H "$header"); done
@@ -40,16 +28,15 @@ ask() {
   case $who in
     curl) curl -s --http2 --max-time 30 -A webclaw-rattle-baseline -o "$body" -w '%{http_code}' "$url" ;;
     curl-dressed) curl -s --http2 --max-time 30 "${dress[@]}" -o "$body" -w '%{http_code}' "$url" ;;
-    ours) "$out/plain" "$url" "$body" 2> "$body.error" | sed 's/.*,//' ;;
-    ours-dressed) "$out/dressed" "$url" "$body" 2> "$body.error" | sed 's/.*,//' ;;
+    ours) "$out/client" "$url" "$body" 2> "$body.error" | sed 's/.*,//' ;;
     webclaw) timeout 40 "$webclaw" "$url" --raw-html > "$body" 2> "$body.error" && echo ok || echo failed ;;
   esac
 }
 
 echo "url,round,client,code,bytes,title" > "$out/hard.csv"
 for round in 1 2; do
-  order=(curl curl-dressed ours ours-dressed webclaw)
-  [ "$round" = 1 ] || order=(webclaw ours-dressed ours curl-dressed curl)
+  order=(curl curl-dressed ours webclaw)
+  [ "$round" = 1 ] || order=(webclaw ours curl-dressed curl)
   while read -r url; do
     for who in "${order[@]}"; do
       body="$out/$(sed 's|https://||; s|[^a-z0-9]|_|g' <<< "$url").$round.$who"

@@ -2,9 +2,25 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use crate::inflate::unpack;
+
 pub const MAX_BODY: usize = 1 << 26;
-pub const HEADERS: &[(&str, &str)] =
-    &[("User-Agent", "webclaw-rattle-baseline"), ("Accept", "*/*")];
+pub const HEADERS: &[(&str, &str)] = &[
+    ("Sec-Fetch-Dest", "document"),
+    (
+        "User-Agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+    ),
+    (
+        "Accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    ),
+    ("Sec-Fetch-Site", "none"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Accept-Language", "en-US,en;q=0.9"),
+    ("Priority", "u=0, i"),
+    ("Accept-Encoding", "gzip, deflate"),
+];
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_DOWNLOAD: u64 = 1 << 24;
@@ -20,7 +36,7 @@ pub fn request(host: &str, path: &str) -> String {
     for (name, value) in HEADERS {
         out.push_str(&format!("{name}: {value}\r\n"));
     }
-    out.push_str("Connection: close\r\n\r\n");
+    out.push_str("Connection: keep-alive\r\n\r\n");
     out
 }
 
@@ -34,7 +50,8 @@ pub fn download(url: &str, question: Option<&[u8]>) -> Result<Vec<u8>, String> {
         addresses.push(address);
     }
     let mut stream = dial(&addresses, PATIENCE)?;
-    let mut message = request(host, path).into_bytes();
+    let mut message =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").into_bytes();
     if let Some(question) = question {
         message = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/ocsp-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -115,6 +132,7 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
 
     let mut length = None;
     let mut is_chunked = false;
+    let mut encoding = String::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err("malformed header");
@@ -127,6 +145,8 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
             }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             is_chunked = value.eq_ignore_ascii_case("chunked");
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            encoding = value.to_ascii_lowercase();
         }
     }
     if status == 204 || status == 304 {
@@ -148,7 +168,10 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
         None
     };
     match body {
-        Some(body) => Ok(Some(Response { status, body })),
+        Some(body) => {
+            let body = unpack(&encoding, body, MAX_BODY)?;
+            Ok(Some(Response { status, body }))
+        }
         None if is_closed => Err("response cut short"),
         None if received.len() > 2 * MAX_BODY => Err("response too long"),
         None => Ok(None),
@@ -249,6 +272,11 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\nA\r\n, 10 bytes\r\n0\r\n",
             200,
             b"hello, 10 bytes",
+        );
+        complete(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: Deflate\r\nContent-Length: 7\r\n\r\n\x01\x02\0\xfd\xffhi",
+            200,
+            b"hi",
         );
         let open = b"HTTP/1.1 200 OK\r\n\r\nhi";
         assert_eq!(parse(open, false), Ok(None));

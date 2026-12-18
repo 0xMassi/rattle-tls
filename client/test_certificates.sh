@@ -3,6 +3,7 @@ set -euo pipefail
 client=$(realpath "${1:?usage: test_certificates.sh CLIENT}")
 work=$(mktemp -d)
 servers=()
+options=()
 trap 'kill ${servers[@]+"${servers[@]}"} 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
 export HOME=$work
@@ -53,7 +54,7 @@ try() {
   fi
   [ -z "$staple" ] || extra+=(-status_file "$staple")
   openssl s_server -accept "127.0.0.1:$port" -tls1_3 -WWW -quiet -key "$leaf.key" -cert "$leaf.pem" \
-    ${extra[@]+"${extra[@]}"} -cipher DEFAULT@SECLEVEL=0 > "$port.log" 2>&1 &
+    ${extra[@]+"${extra[@]}"} ${options[@]+"${options[@]}"} -cipher DEFAULT@SECLEVEL=0 > "$port.log" 2>&1 &
   servers+=($!)
   disown
   until (exec 3<> "/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
@@ -101,6 +102,15 @@ try "P-256 site" ,200 p256 middle.pem
 try "P-384 site" ,200 p384 middle_rsa.pem
 try "RSA site, SHA-512" ,200 rsa middle_rsa.pem
 try "signed by the root" ,200 direct ""
+for cipher in AES_128_GCM_SHA256 AES_256_GCM_SHA384 CHACHA20_POLY1305_SHA256; do
+  for group in X25519 P-256; do
+    options=(-ciphersuites "TLS_$cipher" -groups "$group")
+    try "$cipher with $group" ,200 p256 middle.pem
+  done
+done
+options=(-groups P-384)
+try "key the client cannot make" "a key we cannot make" p256 middle.pem
+options=()
 try "unrelated extra certificates" ,200 p256 "other.pem middle_rsa.pem middle.pem"
 untrusted="not from a trusted authority"
 try "expired" "has expired" expired middle.pem
