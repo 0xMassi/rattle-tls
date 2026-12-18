@@ -47,6 +47,8 @@ Loading the system CA store costs the client about 18 ms, but curl does it while
     rustc --edition 2024 --test -O -C overflow-checks=on client/src/main.rs -o /tmp/t && /tmp/t
     rustc --edition 2024 -O client/src/main.rs -o /tmp/client && /tmp/client https://example.com/ body.html
 
+On the lab machine, `client/build.sh OUTPUT` builds it with Rattle, without proofs. `RATTLE` picks another compiler, such as `build/stage2/rattle`.
+
 **It does not check certificates.** The connection is encrypted, but anyone able to intercept it could pose as the site. Use it for measurements on public pages only.
 
 - Offers only TLS 1.3 with X25519 and ChaCha20-Poly1305. No HelloRetryRequest, resumption, client certificates or key updates.
