@@ -6,7 +6,9 @@ mod ecdsa;
 mod hash;
 mod hkdf;
 mod hmac;
+mod hpack;
 mod http;
+mod http2;
 mod poly1305;
 mod revocation;
 mod roots;
@@ -81,20 +83,42 @@ fn fetch(url: &str) -> Result<(String, Response), String> {
     revocation::check(&identity.links, identity.staple.as_deref(), trust.now)
         .map_err(|e| format!("revocation: {e}"))?;
     let checked = Instant::now();
-    tls.write(http::request(host, path).as_bytes())
-        .map_err(|e| format!("send: {e}"))?;
+    let mut exchange = None;
+    let request = if identity.speaks_http2 {
+        exchange = Some(http2::Exchange::new());
+        http2::request(host, path)?
+    } else {
+        http::request(host, path).into_bytes()
+    };
+    tls.write(&request).map_err(|e| format!("send: {e}"))?;
 
     let mut received = Vec::new();
     let mut first = None;
     loop {
         let part = tls.read().map_err(|e| format!("receive: {e}"))?;
-        if first.is_none() {
-            first = Some(Instant::now());
-        }
-        if let Some(part) = &part {
-            received.extend_from_slice(part);
-        }
-        if let Some(response) = http::parse(&received, part.is_none())? {
+        let now = Instant::now();
+        let response = match (&mut exchange, &part) {
+            (Some(exchange), Some(part)) => {
+                let mut reply = Vec::new();
+                let response = exchange.take(part, &mut reply)?;
+                if response.is_none() && !reply.is_empty() {
+                    tls.write(&reply).map_err(|e| format!("send: {e}"))?;
+                }
+                if exchange.has_started() && first.is_none() {
+                    first = Some(now);
+                }
+                response
+            }
+            (Some(_), None) => return Err(String::from("response cut short")),
+            (None, _) => {
+                first = first.or(Some(now));
+                if let Some(part) = &part {
+                    received.extend_from_slice(part);
+                }
+                http::parse(&received, part.is_none())?
+            }
+        };
+        if let Some(response) = response {
             let done = Instant::now();
             let first = first.unwrap_or(done);
             let timings = format!(

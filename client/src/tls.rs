@@ -54,6 +54,7 @@ pub struct Entropy {
 pub struct Identity {
     pub links: Vec<Link>,
     pub staple: Option<Vec<u8>>,
+    pub speaks_http2: bool,
 }
 
 pub struct Tls<S> {
@@ -98,12 +99,14 @@ impl<S: Read + Write> Tls<S> {
         let server_secret = derive(&handshake, b"s hs traffic", &hash);
         tls.reading = Some(Keys::new(&server_secret));
 
-        transcript.update(&tls.message(8)?);
+        let extensions = tls.message(8)?;
+        let speaks_http2 = read_protocol(&extensions)?;
+        transcript.update(&extensions);
         let certificates = tls.message(11)?;
         transcript.update(&certificates);
         let proof = tls.message(15)?;
         let hash = transcript.clone().finish();
-        let identity = authenticate(&certificates, &proof, &hash, host, trust)?;
+        let mut identity = authenticate(&certificates, &proof, &hash, host, trust)?;
         transcript.update(&proof);
         let expected = finished(&server_secret, &transcript.clone().finish());
         let finish = tls.message(20)?;
@@ -122,6 +125,7 @@ impl<S: Read + Write> Tls<S> {
         reply.extend_from_slice(&prefixed(3, &finished(&client_secret, &hash)));
         tls.send(HANDSHAKE, &reply)?;
         tls.writing = Some(Keys::new(&derive(&master, b"c ap traffic", &hash)));
+        identity.speaks_http2 = speaks_http2;
         Ok((tls, identity))
     }
 
@@ -334,7 +338,7 @@ fn client_hello(host: &str, entropy: &Entropy) -> Vec<u8> {
         (5, vec![1, 0, 0, 0, 0]),
         (10, prefixed(2, &[0, 29])),
         (13, prefixed(2, &schemes)),
-        (16, prefixed(2, &prefixed(1, b"http/1.1"))),
+        (16, prefixed(2, b"\x02h2\x08http/1.1")),
         (43, prefixed(1, &[3, 4])),
         (51, prefixed(2, &share)),
     ] {
@@ -452,10 +456,36 @@ fn authenticate(
         _ => false,
     };
     if is_proven {
-        Ok(Identity { links, staple })
+        Ok(Identity {
+            links,
+            staple,
+            speaks_http2: false,
+        })
     } else {
         Err(TlsError::Protocol("server does not own its certificate"))
     }
+}
+
+fn read_protocol(message: &[u8]) -> Result<bool, TlsError> {
+    let mut reader = Reader {
+        rest: &message[4..],
+    };
+    if reader.number(2)? != reader.rest.len() {
+        return Err(TlsError::Protocol("wrong extensions length"));
+    }
+    while !reader.rest.is_empty() {
+        let kind = reader.number(2)?;
+        let length = reader.number(2)?;
+        let body = reader.take(length)?;
+        if kind == 16 {
+            return match body {
+                b"\x00\x03\x02h2" => Ok(true),
+                b"\x00\x09\x08http/1.1" => Ok(false),
+                _ => Err(TlsError::Protocol("server chose an unknown protocol")),
+            };
+        }
+    }
+    Ok(false)
 }
 
 fn read_staple(extensions: &[u8]) -> Result<Option<Vec<u8>>, TlsError> {
@@ -586,6 +616,23 @@ mod tests {
             hex(&master_secret(&secret)),
             "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
         );
+    }
+
+    #[test]
+    fn protocol_is_one_we_offered() {
+        let read = |list: &[u8]| read_protocol(&[&[8, 0, 0, 0], list].concat()).ok();
+        assert_eq!(read(b"\0\0"), Some(false));
+        assert_eq!(read(b"\0\x09\0\x10\0\x05\0\x03\x02h2"), Some(true));
+        assert_eq!(read(b"\0\x0d\0\0\0\0\0\x10\0\x05\0\x03\x02h2"), Some(true));
+        assert_eq!(read(b"\0\x0f\0\x10\0\x0b\0\x09\x08http/1.1"), Some(false));
+        for bad in [
+            &b""[..],
+            b"\0\x01",
+            b"\0\x09\0\x10\0\x05\0\x03\x02h3",
+            b"\0\x05\0\x10\0\x05\0",
+        ] {
+            assert_eq!(read(bad), None);
+        }
     }
 
     #[test]

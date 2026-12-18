@@ -2,7 +2,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-const MAX_BODY: usize = 1 << 26;
+pub const MAX_BODY: usize = 1 << 26;
+pub const HEADERS: &[(&str, &str)] =
+    &[("User-Agent", "webclaw-rattle-baseline"), ("Accept", "*/*")];
+
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_DOWNLOAD: u64 = 1 << 24;
 
@@ -13,9 +16,12 @@ pub struct Response {
 }
 
 pub fn request(host: &str, path: &str) -> String {
-    format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: webclaw-rattle-baseline\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    )
+    let mut out = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (name, value) in HEADERS {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
 }
 
 pub fn download(url: &str, question: Option<&[u8]>) -> Result<Vec<u8>, String> {

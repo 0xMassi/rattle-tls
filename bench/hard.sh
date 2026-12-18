@@ -19,13 +19,14 @@ headers=(
 )
 
 cp -R "$here/../client/src" "$out/dressed-src"
-python3 - "$out/dressed-src/http.rs" "$agent" "${headers[@]}" <<'PY'
-import sys
-path, agent, *headers = sys.argv[1:]
+python3 - "$out/dressed-src/http.rs" "User-Agent: $agent" "${headers[@]}" <<'PY'
+import re, sys
+path, *headers = sys.argv[1:]
 text = open(path).read()
-plain = "User-Agent: webclaw-rattle-baseline\\r\\nAccept: */*\\r\\n"
-assert text.count(plain) == 1
-open(path, "w").write(text.replace(plain, "".join(f"{h}\\r\\n" for h in [f"User-Agent: {agent}", *headers])))
+pairs = "".join('("%s", "%s"),' % tuple(h.split(": ", 1)) for h in headers)
+text, count = re.subn(r"(pub const HEADERS: [^=]*=\s*&\[).*?\];", lambda m: m[1] + pairs + "];", text, flags=re.S)
+assert count == 1
+open(path, "w").write(text)
 PY
 rustc --edition 2024 -O "$here/../client/src/main.rs" -o "$out/plain"
 rustc --edition 2024 -O "$out/dressed-src/main.rs" -o "$out/dressed"
@@ -37,8 +38,8 @@ for header in "${headers[@]}"; do dress+=(-H "$header"); done
 ask() {
   local who=$1 url=$2 body=$3
   case $who in
-    curl) curl -s --http1.1 --max-time 30 -A webclaw-rattle-baseline -o "$body" -w '%{http_code}' "$url" ;;
-    curl-dressed) curl -s --http1.1 --max-time 30 "${dress[@]}" -o "$body" -w '%{http_code}' "$url" ;;
+    curl) curl -s --http2 --max-time 30 -A webclaw-rattle-baseline -o "$body" -w '%{http_code}' "$url" ;;
+    curl-dressed) curl -s --http2 --max-time 30 "${dress[@]}" -o "$body" -w '%{http_code}' "$url" ;;
     ours) "$out/plain" "$url" "$body" 2> "$body.error" | sed 's/.*,//' ;;
     ours-dressed) "$out/dressed" "$url" "$body" 2> "$body.error" | sed 's/.*,//' ;;
     webclaw) timeout 40 "$webclaw" "$url" --raw-html > "$body" 2> "$body.error" && echo ok || echo failed ;;

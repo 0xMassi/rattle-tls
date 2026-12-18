@@ -11,7 +11,7 @@ trap 'rm -rf "$body" "$homes"' EXIT
 
 with_curl() {
   local format="%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{http_code}\n"
-  curl -s -o "$body" --http1.1 --tlsv1.3 --max-time 20 -A "webclaw-rattle-baseline" -H "Connection: close" -w "$format" "$@" \
+  curl -s -o "$body" --http2 --tlsv1.3 --max-time 20 -A "webclaw-rattle-baseline" -H "Connection: close" -w "$format" "$@" \
     | awk '{printf "%.2f,%.2f,%.2f,0,%.2f,%.2f,%s", $1*1000, ($2-$1)*1000, ($3-$2)*1000, ($4-$3)*1000, $5*1000, $6}'
 }
 
