@@ -52,3 +52,20 @@ Loading the system CA store costs the client about 18 ms, but curl does it while
 - Offers only TLS 1.3 with X25519 and ChaCha20-Poly1305. No HelloRetryRequest, resumption, client certificates or key updates.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
 - `tls`: key schedule checked against the RFC 8448 trace.
+
+## First results (2026-12-18, Linux x86-64, client built by rustc)
+
+`bench/compare.sh` takes turns between curl, curl without certificate checks (`-k`, the fair comparison, since the client checks none) and the client. 10 runs each, medians in ms, full data in `bench/rustc.csv`. All 80 client requests succeeded.
+
+| site | tls curl | tls curl -k | tls client | total curl | total curl -k | total client |
+|---|---|---|---|---|---|---|
+| example.com | 21.1 | 14.4 | 10.8 | 46.9 | 39.2 | 34.7 |
+| www.cloudflare.com | 20.1 | 13.0 | 10.3 | 98.5 | 87.0 | 88.7 |
+| github.com | 42.4 | 41.5 | 38.7 | 313.0 | 311.5 | 310.0 |
+| en.wikipedia.org | 40.8 | 38.2 | 35.2 | 341.4 | 338.6 | 333.6 |
+| www.google.com | 19.5 | 3.8 | 1.1 | 57.5 | 43.9 | 39.5 |
+| news.ycombinator.com | 177.8 | 179.4 | 171.2 | 722.6 | 715.7 | 686.4 |
+| www.rust-lang.org | 19.6 | 6.7 | 4.5 | 27.2 | 13.8 | 11.5 |
+| httpbin.org | 109.8 | 107.4 | 103.5 | 320.2 | 317.3 | 311.8 |
+
+This is not a Rattle result yet: the compiler is still building.
