@@ -86,14 +86,41 @@ The reference is Google Chrome 158.0.8127.108 on this Mac, recorded by `bench/ch
 | server asks for another key (P-256) | same bytes | both hellos same | same |
 | redirect with cookies, HTTP/2 | same bytes, both requests | same | same |
 | redirect with cookies, HTTP/1.1 | same bytes, both requests | same | same |
+| three requests to one site, HTTP/2 | same bytes, one connection | same | same |
+| three requests to one site, HTTP/1.1 | same bytes, one connection | same | same |
+| server raises its header table to 65,536 | same bytes | same | same |
+| server sets its header table to 0 | same bytes | same | same |
+| server closes after answering, HTTP/2 | same bytes, both connections | both same, the second resumed | same |
+| server closes after answering, HTTP/1.1 | same bytes, both connections | both same, the second resumed | same |
 
-"Same hello" means equal once the extensions are sorted and the random parts are left out: Chrome shuffles its extensions and picks new GREASE values, keys and padding for every connection. Over 400 hellos the client's shuffle put each extension first between 17 and 34 times (24 expected), used all 16 GREASE values, and spread the four padding lengths 96, 103, 107 and 94 times. The same comparison run on the Safari profile fails all 14 checks, so the check can fail.
+"Same hello" means equal once the extensions are sorted and the random parts are left out: Chrome shuffles its extensions and picks new GREASE values, keys and padding for every connection. Over 400 hellos the client's shuffle put each extension first between 17 and 34 times (24 expected), used all 16 GREASE values, and spread the four padding lengths 96, 103, 107 and 94 times. The same comparison run on the Safari profile fails all 32 checks, so the check can fail.
 
 What it took: the hybrid post-quantum key exchange X25519MLKEM768 with a second X25519 key, as Chrome uses two; certificates compressed with brotli; Chrome's extension for HTTP/2 settings inside the handshake (the client answers it the way Chrome does, in one record with its Finished); the two records of Chrome's HTTP/2 opening sent in one write; cookies as separate HTTP/2 headers; the header order Chrome uses after a redirect, which differs from the first request; and zstd, which Chrome accepts.
 
 tls.peet.ws, asked by both, gives the client and Chrome the same JA4 (`t13d1517h2_8daaf6152771_cb7bf5808d99`), the same peetprint and the same HTTP/2 fingerprint (`1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`). JA3 differs between any two Chrome connections, since it depends on the shuffled order.
 
-**Not compared with Chrome:** what the client sends later in a connection. Chrome reuses a connection for more requests, resumes sessions, and tells a server how much it has read after 3 MB; the client opens one connection per request, never resumes, and its read reports follow Chrome's rule from reading the code path, not from a recording. TCP itself comes from the operating system. The language header is `en-US,en;q=0.9`, set in the recording with `--accept-lang`.
+### Later in a connection
+
+A browser that follows a redirect to the same site does not start over, and neither does the client now. Each line was first recorded from Chrome, then matched:
+
+- **One connection for the whole visit.** A redirect to the same host and port goes out on the connection already open, over HTTP/2 as stream 3, 5 and so on, over HTTP/1.1 as the next request. httpbingo.org/redirect/3 takes one handshake for its four requests.
+- **Later HTTP/2 requests are short.** HTTP/2 keeps a table of headers already sent, and a later request points at table entries where it can. Chrome's second request is 48 bytes where the first was 470, and the client's is the same 48 bytes. When the server changes the table size, Chrome announces the new size at the start of its next request, and so does the client (`3fe1ff03` for 65,536, `20` for 0).
+- **A redirect that has not finished is cancelled.** If the redirect's stream is still open when its headers arrive, Chrome sends RST_STREAM with code CANCEL just before the next request. The client does the same, and no longer reads the rest of a redirect's body over HTTP/2.
+- **A closed connection is noticed before it is used.** If the server closed while the client was busy, the client opens a new connection without first sending into the old one. It waits 2 ms for the close to arrive.
+- **Sessions resume.** The session tickets a server sends are kept. A new connection to the same host and port offers the newest one in a `pre_shared_key` extension, placed last as Chrome places it, and the server may then skip its certificate. OpenSSL 3.6.5 and 3.0.13 both accepted the client's offer. A ticket is used once.
+- **Read reports.** Over HTTP/2 a client tells the server how much it has read. Chrome reports once more than half the window is unreported and reads 8,192 bytes at a time, so every report is between half the window and 8,192 bytes more. The client counts the same way.
+
+`bench/chrome/large-158.txt` has the reports for a 20 MB download. Chrome sent the same list in two runs. The client sends the same three stream values in another order (3153911, 3153920, 3145737 where Chrome has 3145737, 3153920, 3153911), and 7872503 where Chrome's first connection report is 7864329. The order depends on where Chrome's reads fall inside each record, which was not worked out.
+
+**Still different from Chrome:**
+
+- Chrome opens spare connections. Each recording has one or two that finish the handshake and carry no request. The client opens none. In the HTTP/1.1 case where the server closes, Chrome used its spare connection in one run and resumed in the other; the client always resumes, and the reference is the run where Chrome resumed.
+- Chrome sometimes cancels a redirect's stream that had already ended: 5 of 8 redirects in three recordings. The client never does. The server used for the recordings leaves the stream open, where both always cancel.
+- A ticket that allows early data is not kept, so no resumption happens on servers that offer it. Chrome would resume there and add an `early_data` extension. No recording of that exists here.
+- The first request never reflects the server's settings. A server that sends its settings before the client's first request would get a table-size line from Chrome in that first request, if Chrome reads them in time. Not recorded.
+- Connections are kept for one host and port. Chrome also reuses an HTTP/2 connection for another host with the same certificate and address.
+- The Safari profile still opens one connection per request and never resumes.
+- TCP itself comes from the operating system. The language header is `en-US,en;q=0.9`, set in the recording with `--accept-lang`.
 
 ### Sites that judge the client, as Chrome
 
@@ -129,11 +156,11 @@ Medians in ms over 10 runs per site and profile, all 160 requests answered 200 (
 
 The runs above use the rustc build on the Mac. On the lab machine, `client/build.sh OUT -O3` builds the same source with Rattle in 1.3 s, with no change for Rattle:
 
-- `client/unit.sh`: 101 tests, 100 return and the one that should panic does.
+- `client/unit.sh`: 104 tests, 103 return and the one that should panic does.
 - `client/test_certificates.sh`: 57 of 57.
-- `bench/chrome/compare.py` against the recorded Chrome: all 14 checks the same. The local server there is OpenSSL 3.0.13, which takes the plain X25519 key; the Mac run, with OpenSSL 3.6.5, takes the hybrid one.
+- `bench/chrome/compare.py` against the recorded Chrome: all 32 checks the same, the resumed connection included. The local server there is OpenSSL 3.0.13, which takes the plain X25519 key; the Mac run, with OpenSSL 3.6.5, takes the hybrid one.
 - tls.peet.ws: the same JA4, peetprint and HTTP/2 fingerprint as Chrome.
-- The 8 baseline sites, facebook.com (zstd) and google.com (settings extension, hybrid key) answer 200.
+- The 8 baseline sites, facebook.com (zstd) and google.com (settings extension, hybrid key) answer 200. httpbingo.org/redirect/3 is followed on one connection, and a 10 MB file from proof.ovh.net arrives whole.
 
 From the datacenter with that build, two rounds, same verdict in both (`bench/profiles-rattle.csv`): as Chrome it gets 10 of the 18 sites, as Safari 9.
 
@@ -144,7 +171,33 @@ From the datacenter with that build, two rounds, same verdict in both (`bench/pr
 | amazon | 200 with a 3,781-byte page that is not the shop | the same |
 | adidas, etsy, g2, glassdoor, indeed, reuters, ticketmaster | refused | refused |
 
-The Rattle build was not run from home this time.
+From home with the same binary, two rounds, same verdict in both (`bench/profiles-rattle-home.csv`). It ran on the ARM Mac mini under QEMU 8.2.2 in a container. As Chrome it gets 11 of 18, as Safari 13:
+
+| site | as Chrome | as Safari |
+|---|---|---|
+| chatgpt, bestbuy, crunchbase, instagram, leboncoin, linkedin, nike, ticketmaster, walmart, zalando, zillow | page | page |
+| glassdoor | 403 | page |
+| reuters | 401 | page |
+| indeed | 403, "Security Check" | 403, "Security Check" |
+| adidas | 200, challenge only | 200, challenge only |
+| amazon | 202, challenge only | 202, challenge only |
+| etsy, g2 | 403 | 403 |
+
+That is the rustc table above with indeed lost for both profiles. indeed refused the emulated build before, when it was slow (see "Built by Rattle" below); whether speed is the reason again was not tested.
+
+### The six closed sites, with a browser that runs their JavaScript
+
+The six sites closed to the Chrome profile were asked again from home with webclaw built with `--features browser`, which loads the page in a local Chrome. Two rounds each (`bench/render-home.csv`).
+
+| site | `--browser-profile DIR` | `--solve` |
+|---|---|---|
+| amazon | page both rounds (62 and 469 words) | not run |
+| reuters | nothing, then the page on the second visit (2,144 words) | not run |
+| adidas | no readable content | page both rounds (881 words) |
+| etsy, g2 | 403 | 403 |
+| glassdoor | 403 | challenge still shown after 69 s |
+
+Three of the six open once their JavaScript runs: amazon, reuters on its second visit, and adidas. etsy, g2 and glassdoor stay closed to a local Chrome driven by a program. `--render always` alone does not help here: webclaw skips rendering when the plain fetch is refused, so the browser has to load the page itself (`--browser-profile`).
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
 

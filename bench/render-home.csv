@@ -1,0 +1,21 @@
+url,mode,round,seconds,words,title
+https://www.adidas.com/us,browser profile,1,4,0,
+https://www.amazon.com/,browser profile,1,1,62,Amazon.com. Spend less. Smile more.
+https://www.etsy.com/,browser profile,1,1,0,
+https://www.g2.com/,browser profile,1,2,0,
+https://www.glassdoor.com/index.htm,browser profile,1,1,0,
+https://www.reuters.com/,browser profile,1,2,0,
+https://www.adidas.com/us,browser profile,2,2,0,
+https://www.amazon.com/,browser profile,2,1,469,Amazon.com. Spend less. Smile more.
+https://www.etsy.com/,browser profile,2,2,0,
+https://www.g2.com/,browser profile,2,1,0,
+https://www.glassdoor.com/index.htm,browser profile,2,1,0,
+https://www.reuters.com/,browser profile,2,4,2144,Reuters | Breaking International News & Views
+https://www.adidas.com/us,solve,1,4,881,Sneakers and Activewear | adidas US
+https://www.etsy.com/,solve,1,3,0,
+https://www.g2.com/,solve,1,3,0,
+https://www.glassdoor.com/index.htm,solve,1,69,0,
+https://www.adidas.com/us,solve,2,4,881,Sneakers and Activewear | adidas US
+https://www.etsy.com/,solve,2,3,0,
+https://www.g2.com/,solve,2,3,0,
+https://www.glassdoor.com/index.htm,solve,2,69,0,
