@@ -23,7 +23,7 @@ TLS is written in Rattle from scratch, not called through FFI.
 ## Lab machine
 
 - Linux x86-64 VM (16 vCPU, 64 GB RAM, Ubuntu 24.04).
-- Toolchain: `~/rattle`, bootstrap log in `~/setup.log`, compiler lands in `~/rattle/rattle/build/rattle`. A working stage 2 compiler is kept in `~/rattle-stage2`; `./bootstrap.sh ~/rattle-stage2` rebuilds the rest from it, faster than from nothing.
+- Toolchain: `~/rattle`, bootstrap log in `~/setup.log`, compiler lands in `~/rattle/rattle/build/rattle`. Finished on 2026-12-19 after 3 h 20 min, stages 4 and 5 equal.
 
 ## Baseline (2026-12-18, Linux x86-64, curl 8.5.0 + OpenSSL 3.0.13, TLS 1.3, HTTP/1.1, 10 fresh connections per URL)
 
@@ -128,7 +128,7 @@ A single request gains nothing from HTTP/2, whose advantage is many requests on 
 
 ## Built by Rattle (2026-12-19)
 
-Built with the bootstrap's stage 2 compiler at `-O3`: 31 s on 16 cores, an 877 KB static binary, the same bytes when built again. All 91 unit tests and all 57 certificate cases pass, the latter three times in a row.
+Built at `-O3`: an 877 KB static binary. The bootstrap's stage 2 compiler, used for the tests below, takes 31 s on 16 cores; the finished one takes 1.3 s and writes the same bytes. All 91 unit tests and all 57 certificate cases pass, the latter three times in a row.
 
 Medians in ms, 10 runs each, compiler build paused, evidence kept. The rustc build was measured right after (`bench/rattle.csv`, `bench/rattle-rustc.csv`).
 
