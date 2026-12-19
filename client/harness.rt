@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+macro_rules! with_tests {
+    ($callback:ident) => { builtin # with_tests };
+}
+macro_rules! run {
+    ($($id:literal => $test:path,)*) => {
+        match std::env::args().nth(1) {
+            None => { $(println!("{:x} {}", { let id: u64 = $id; id }, stringify!($test));)* 0 }
+            Some(wanted) => {
+                $(if format!("{:x}", { let id: u64 = $id; id }) == wanted { $test(); return 50; })*
+                52
+            }
+        }
+    };
+}
+fn main() -> u8 {
+    with_tests!(run)
+}

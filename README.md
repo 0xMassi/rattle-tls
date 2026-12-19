@@ -2,6 +2,8 @@
 
 Private spike: can [Rattle](https://github.com/anthropics/rattle) carry a webclaw fetch path (TCP + TLS + HTTP), and what does it cost in latency?
 
+**Answer so far (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, and opens the same 15 of 18 hard sites. No proofs yet. See [Built by Rattle](#built-by-rattle-2026-12-19).
+
 ## What Rattle gives us (read 2026-12-18)
 
 - Rust dialect with `requires`/`ensures` contracts, proved down to x86 bytes. `rattle build --unproved` skips proofs.
@@ -21,7 +23,7 @@ TLS is written in Rattle from scratch, not called through FFI.
 ## Lab machine
 
 - Linux x86-64 VM (16 vCPU, 64 GB RAM, Ubuntu 24.04).
-- Toolchain: `~/rattle`, bootstrap log in `~/setup.log`, compiler lands in `~/rattle/rattle/build/rattle`.
+- Toolchain: `~/rattle`, bootstrap log in `~/setup.log`, compiler lands in `~/rattle/rattle/build/rattle`. A working stage 2 compiler is kept in `~/rattle-stage2`; `./bootstrap.sh ~/rattle-stage2` rebuilds the rest from it, faster than from nothing.
 
 ## Baseline (2026-12-18, Linux x86-64, curl 8.5.0 + OpenSSL 3.0.13, TLS 1.3, HTTP/1.1, 10 fresh connections per URL)
 
@@ -47,7 +49,7 @@ Loading the system CA store costs the client about 18 ms, but curl does it while
     rustc --edition 2024 --test -O -C overflow-checks=on client/src/main.rs -o /tmp/t && /tmp/t
     rustc --edition 2024 -O client/src/main.rs -o /tmp/client && /tmp/client https://example.com/ body.html
 
-On the lab machine, `client/build.sh OUTPUT` builds it with Rattle, without proofs. `RATTLE` picks another compiler, such as `build/stage2/rattle`.
+On the lab machine, `client/build.sh OUTPUT -O3` builds it with Rattle, without proofs, and `client/unit.sh FOLDER` runs the unit tests built the same way. `RATTLE` picks another compiler, such as `build/stage2/rattle`. `client/build-early.sh OUTPUT client/src/main.rs` needs only the first-stage compiler, and gives a slow client.
 
 It checks certificates against the system's trusted authorities (or `SSL_CERT_FILE`): signatures up to a root, dates, usage, the site's name, and that the server owns the key. `client/test_certificates.sh CLIENT` runs it against servers with good and bad certificates.
 
@@ -86,7 +88,7 @@ It also refuses revoked certificates. For each certificate below the root it tak
 | www.rust-lang.org | 19.6 | 6.9 | 8.6 | 26.8 | 13.9 | 15.0 |
 | httpbin.org | 109.2 | 106.2 | 108.8 | 318.8 | 314.1 | 317.4 |
 
-The client reads the authorities' file before it starts the clock, which curl does inside its handshake. This is not a Rattle result yet: the compiler is still building.
+The client reads the authorities' file before it starts the clock, which curl does inside its handshake. For the Rattle build, see below.
 
 ### Cost of revocation checks
 
@@ -123,6 +125,35 @@ Medians of total time in ms, 10 runs each, compiler build paused, evidence kept.
 | httpbin.org | 319.4 | 324.1 | 319.6 | 323.0 |
 
 A single request gains nothing from HTTP/2, whose advantage is many requests on one connection.
+
+## Built by Rattle (2026-12-19)
+
+Built with the bootstrap's stage 2 compiler at `-O3`: 31 s on 16 cores, an 877 KB static binary, the same bytes when built again. All 91 unit tests and all 57 certificate cases pass, the latter three times in a row.
+
+Medians in ms, 10 runs each, compiler build paused, evidence kept. The rustc build was measured right after (`bench/rattle.csv`, `bench/rattle-rustc.csv`).
+
+| site | tls curl | tls rustc | tls Rattle | total curl | total rustc | total Rattle |
+|---|---|---|---|---|---|---|
+| example.com | 21.1 | 15.1 | 15.2 | 45.9 | 42.8 | 42.6 |
+| www.cloudflare.com | 20.1 | 12.9 | 13.6 | 91.2 | 88.6 | 87.3 |
+| github.com | 42.0 | 41.8 | 41.5 | 311.1 | 238.2 | 237.9 |
+| en.wikipedia.org | 40.4 | 40.4 | 40.1 | 343.1 | 249.0 | 249.4 |
+| www.google.com | 19.6 | 4.5 | 3.5 | 58.6 | 88.0 | 91.9 |
+| news.ycombinator.com | 176.4 | 176.9 | 176.5 | 693.0 | 539.8 | 532.8 |
+| rust-lang.org | 19.8 | 8.8 | 7.2 | 27.0 | 22.0 | 18.5 |
+| httpbin.org | 109.5 | 109.2 | 109.1 | 320.3 | 324.3 | 323.8 |
+
+One of the 160 Rattle requests failed: the authority's server for rust-lang.org took the connection and sent nothing, twice. Two of the 160 rustc requests failed because the network was unreachable.
+
+Hard sites, two tries each:
+
+- From the datacenter (`bench/hard-rattle.csv`): the same status as the reference client in every round, on all 18.
+- From home (`bench/hard-rattle-home.csv`): 14 of 18, the same sites as the rustc build; glassdoor one time of two. The binary ran on an ARM Mac under QEMU 8.2 in a container. QEMU before 7.2 lacks AVX2 and stops at an illegal instruction.
+- Either place: 15 of 18, because amazon.com gives its page to the datacenter address. adidas, g2 and etsy refuse both, with pages that demand JavaScript.
+
+Being slow is itself noticed. The unoptimized build took about 0.9 s to finish the handshake under QEMU and 0.6 s more before asking. indeed.com refused it 5 times of 5 and served the rustc build 3 of 3 in the same minutes. The rustc build with the same pauses added was refused 3 of 3, and both builds send a first message of the same structure.
+
+The slow build also showed a bug that the fast one hid: the client read the clock once, so evidence signed a second later looked like it came from the future.
 
 ## Sites that judge the client (2026-12-18)
 
