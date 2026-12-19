@@ -57,21 +57,75 @@ It also refuses revoked certificates. For each certificate below the root it tak
 
 **It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
-- Sends what Safari 18.4 sends: the TLS hello, the HTTP/2 settings and the headers. Over HTTP/1.1 the spelling and order of the headers were not compared with a real Safari.
-- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes. Unpacks gzip, deflate and brotli bodies.
+- Sends what Chrome 158 on macOS sends: the TLS hello, the records, the HTTP/2 opening and the headers, over HTTP/1.1 too. `client --safari URL` sends what Safari 18.4 sends instead; there the spelling and order of the HTTP/1.1 headers were not compared with a real Safari.
+- Speaks HTTP/2 when the server picks it, otherwise HTTP/1.1. One request per connection, no pushes. Unpacks gzip, deflate, brotli and zstd bodies.
 - Follows up to 20 redirects and prints one line per request. Cookies go back only to the site that set them and are forgotten when the run ends. It runs no JavaScript.
-- Works with TLS 1.3 only, with X25519 or P-256 and AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, and zlib-compressed certificates. It also offers P-384, P-521 and TLS 1.2, as Safari does, and gives a clear error when a server insists on one of those. No resumption, client certificates or key updates.
+- Works with TLS 1.3 only, with X25519MLKEM768 (Chrome only), X25519 or P-256 and AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, and certificates compressed with brotli (Chrome) or zlib (Safari). It also offers what the browser offers and it cannot do (P-384, TLS 1.2, ML-DSA signatures, and P-521 as Safari), and gives a clear error when a server insists on one of those. No resumption, client certificates or key updates.
+- `mlkem`, `sha3`: ML-KEM-768 gives OpenSSL 3.6.5's shared secret for a key made from a fixed seed, and OpenSSL's rejection secret for a damaged ciphertext; SHA-3 and SHAKE match hashlib. The division it needs is checked against `/` for every input up to 2^25. Written without secret-dependent branches, lookups or divisions; the compiled code was not inspected.
+- `zstd`: 1,973 of 2,004 streams written by zstd 1.5.7 (levels -5 to 22, with and without checksum, flushed blocks) unpack right; the other 31 use a window above 8 MB, which the client refuses as Chrome does. Of 30,000 damaged streams it never accepts one the reference refuses, and it refuses 401 the reference accepts: 221 whose literals do not use up their bit stream, 173 with a window above 8 MB and 7 with an empty compressed block.
 - `sha256`, `hmac`, `hkdf`, `chacha20poly1305`, `x25519`: checked against the RFC vectors, hashlib and OpenSSL.
 - `aesgcm`, `p256`: 838 Wycheproof cases and 6,000 random comparisons with OpenSSL, no mismatch. 445 more Wycheproof cases use sizes or key encodings that TLS 1.3 does not. All three ciphers with both groups fetch an identical 5 MB file from OpenSSL's server. They are written without secret-dependent branches or lookups; the compiled code was not inspected.
 - `rsa`, `ecdsa`: 6,626 Wycheproof cases. The only two differences are PSS signatures with a 32-byte salt in a file for empty salts; TLS requires that salt.
 - `x509`: 5,330 server cases of x509-limbo. The chain check alone accepts 48 that the suite refuses: 15 revoked or with broken CRLs, 2 that set a depth limit the client has no option for, and the rest break formal rules only. It refuses all valid chains with name constraints.
 - `revocation`: the 22 x509-limbo cases with CRLs. It accepts 2 that the suite refuses, both formal: a list without its number, and a list that names another certificate twice. Signed answers (OCSP) have no such suite; they are covered by `test_certificates.sh` and unit tests.
-- `hpack`: the RFC 7541 response examples and 43,875 header blocks from the public hpack-test-case corpus, none wrong. 3,267 more assume a table larger than the client allows.
+- `hpack`: the RFC 7541 response examples and 43,875 header blocks from the public hpack-test-case corpus, none wrong. 3,267 more assumed a table larger than the 4,096 bytes the client allowed then; it now allows the 65,536 that Chrome announces, and the corpus was not run again.
 - `http2`: unit tests with scripted and damaged frames, plus nine live cases against Node's server, one of them a 20 MB body that arrives identical.
-- `tls`: key schedule checked against the RFC 8448 trace. Both hellos, the first and the one after a server asks for another key, match byte for byte what a reference client sends when it replays Safari, apart from the random parts. So does the HTTP/2 opening, headers and cookies included.
+- `tls` as Chrome: see "As Chrome 158" below. The unit tests hold a recorded Chrome hello and its retry, and the recorded requests.
+- `tls`: key schedule checked against the RFC 8448 trace. As Safari, both hellos, the first and the one after a server asks for another key, match byte for byte what a reference client sends when it replays Safari, apart from the random parts. So does the HTTP/2 opening, headers and cookies included.
 - `inflate`: 1,920 streams written by zlib, all unpacked right, and 60,000 damaged ones, where it disagrees with zlib on 2. zlib refuses those for a header field and an unused table; the unpacked data is intact.
 - `brotli`: 2,668 streams written by the official encoder and 20,032 dictionary words, all right. Of 80,000 damaged streams it agrees with the official decoder on 79,745; the other 255 are whole streams followed by stray bytes, which it ignores.
 - `cookies`, redirects: unit tests, and a local server that checks what comes back. An endless redirect stops after 20.
+
+## As Chrome 158 (2026-12-19, home connection, client built by rustc)
+
+The reference is Google Chrome 158.0.8127.108 on this Mac, recorded by `bench/chrome/capture.sh`: a relay keeps every byte on the wire and a local TLS server keeps the request after decryption. The same script then records the client. `bench/chrome/compare.py bench/chrome/chrome-158 FOLDER` compares the two:
+
+| case | request after decryption | hello | records |
+|---|---|---|---|
+| plain HTTP/2 | same bytes | same | same sizes and order |
+| server asks for another key (P-256) | same bytes | both hellos same | same |
+| redirect with cookies, HTTP/2 | same bytes, both requests | same | same |
+| redirect with cookies, HTTP/1.1 | same bytes, both requests | same | same |
+
+"Same hello" means equal once the extensions are sorted and the random parts are left out: Chrome shuffles its extensions and picks new GREASE values, keys and padding for every connection. Over 400 hellos the client's shuffle put each extension first between 17 and 34 times (24 expected), used all 16 GREASE values, and spread the four padding lengths 96, 103, 107 and 94 times. The same comparison run on the Safari profile fails all 14 checks, so the check can fail.
+
+What it took: the hybrid post-quantum key exchange X25519MLKEM768 with a second X25519 key, as Chrome uses two; certificates compressed with brotli; Chrome's extension for HTTP/2 settings inside the handshake (the client answers it the way Chrome does, in one record with its Finished); the two records of Chrome's HTTP/2 opening sent in one write; cookies as separate HTTP/2 headers; the header order Chrome uses after a redirect, which differs from the first request; and zstd, which Chrome accepts.
+
+tls.peet.ws, asked by both, gives the client and Chrome the same JA4 (`t13d1517h2_8daaf6152771_cb7bf5808d99`), the same peetprint and the same HTTP/2 fingerprint (`1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`). JA3 differs between any two Chrome connections, since it depends on the shuffled order.
+
+**Not compared with Chrome:** what the client sends later in a connection. Chrome reuses a connection for more requests, resumes sessions, and tells a server how much it has read after 3 MB; the client opens one connection per request, never resumes, and its read reports follow Chrome's rule from reading the code path, not from a recording. TCP itself comes from the operating system. The language header is `en-US,en;q=0.9`, set in the recording with `--accept-lang`.
+
+### Sites that judge the client, as Chrome
+
+`bench/profiles.sh` asks the 18 sites twice with each profile (`bench/profiles-home.csv`). `bench/chrome/first.mjs` asks them with the real Chrome, JavaScript switched off, so that the first answer stays visible (`bench/chrome-first-home.csv`).
+
+| site | client as Chrome | real Chrome, no JavaScript | client as Safari |
+|---|---|---|---|
+| chatgpt, bestbuy, crunchbase, indeed, instagram, leboncoin, linkedin, nike, ticketmaster, walmart, zalando, zillow | page | page | page |
+| glassdoor | 403, "Just a moment..." | 403, "Just a moment..." | page |
+| reuters | 401 | 401, then the page on the second visit with the cookie of the first | page |
+| adidas | 200, challenge only | 200, challenge only | 200, challenge only |
+| amazon | 202, challenge only | 202, challenge only | 202, challenge only |
+| etsy, g2 | 403 | 403 | 403 |
+
+As Chrome the client gets 12 of 18, and the real Chrome without JavaScript gets the same 12 on its first visit, with answers of the same size. Safari gets 14: glassdoor and reuters ask Chrome for a JavaScript check that they do not ask of Safari. So matching Chrome did not open more sites. The six that stay closed are closed to Chrome itself until it runs their JavaScript, which this client does not do.
+
+### What the Chrome profile costs
+
+Medians in ms over 10 runs per site and profile, all 160 requests answered 200 (`bench/profiles-speed.csv`). The larger hello and the extra key exchange are not visible in the handshake. google.com answers Chrome later than Safari: the real Chrome also waited 206 ms for the first byte on its first visit (one measurement).
+
+| site | handshake as Chrome | as Safari | total as Chrome | as Safari |
+|---|---|---|---|---|
+| example.com | 22.6 | 22.4 | 65.6 | 69.7 |
+| www.cloudflare.com | 20.1 | 18.8 | 122.9 | 115.8 |
+| github.com | 44.0 | 43.9 | 226.2 | 231.0 |
+| en.wikipedia.org | 33.3 | 31.0 | 173.2 | 172.6 |
+| www.google.com | 36.4 | 37.8 | 340.4 | 207.7 |
+| news.ycombinator.com | 205.0 | 207.6 | 600.1 | 607.8 |
+| rust-lang.org | 22.2 | 22.5 | 67.8 | 65.2 |
+| httpbin.org | 122.5 | 123.1 | 357.4 | 362.6 |
+
+**Not built by Rattle yet:** these runs use the rustc build. The lab machine could not be reached, because gcloud on the laptop asks for a new login.
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
 
