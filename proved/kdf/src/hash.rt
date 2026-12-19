@@ -1,0 +1,36 @@
+use crate::sha256;
+use crate::sha512;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Drop)]
+pub enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Hash {
+    #[total]
+    pub fn size(self) -> usize
+        ensures { result ≡ specs.size_of self }
+    {
+        match self {
+            Hash::Sha256 => 32,
+            Hash::Sha384 => 48,
+            Hash::Sha512 => 64,
+        }
+    }
+
+    #[never_panics]
+    pub fn digest(self, data: &[u8]) -> Vec<u8>
+        requires { length «data».now < specs.max_message self }
+        ensures { result ≡ specs.digest_of self «data».now }
+        ensures sized { length result ≡ specs.size_of self }
+    {
+        match self {
+            Hash::Sha256 => sha256::digest(data).to_vec(),
+            Hash::Sha384 => sha512::digest_384(data).to_vec(),
+            Hash::Sha512 => sha512::digest_512(data).to_vec(),
+        }
+    }
+}

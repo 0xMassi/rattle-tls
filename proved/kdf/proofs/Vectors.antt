@@ -1,0 +1,72 @@
+from Rattle.kdf.specs use hkdf_block, hkdf_blocks, hkdf_expand, hkdf_extract, hmac, xor_each
+from Rattle.kdf.types use hash-Hash as Hash
+from Rattle.sha256.specs use absorb, bytes_of, compress, rounds, schedule, sha256
+from Rattle.sha512.specs use
+    absorb as absorb512, bytes_of as bytes_of512, compress as compress512,
+    rounds as rounds512, schedule as schedule512, sha384, sha512_with
+from native.List use replicate, take
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+rfc4231_tc1_sha256 : hmac Hash.Sha256
+    [ 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11 ]
+    [ 72, 105, 32, 84, 104, 101, 114, 101 ]
+    ≡ [ 176, 52, 76, 97, 216, 219, 56, 83, 92, 168, 175, 206, 175, 11, 241, 43,
+      136, 29, 194, 0, 201, 131, 61, 167, 38, 233, 55, 108, 46, 50, 207, 247 ]
+unfolding hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate
+rfc4231_tc1_sha256 = refl
+rfc4231_tc2_sha256 : hmac Hash.Sha256
+    [ 74, 101, 102, 101 ]
+    [ 119, 104, 97, 116, 32, 100, 111, 32, 121, 97, 32, 119, 97, 110, 116, 32, 102, 111, 114, 32,
+      110, 111, 116, 104, 105, 110, 103, 63 ]
+    ≡ [ 91, 220, 193, 70, 191, 96, 117, 78, 106, 4, 36, 38, 8, 149, 117, 199,
+      90, 0, 63, 8, 157, 39, 57, 131, 157, 236, 88, 185, 100, 236, 56, 67 ]
+unfolding hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate
+rfc4231_tc2_sha256 = refl
+rfc4231_tc2_sha384 : hmac Hash.Sha384
+    [ 74, 101, 102, 101 ]
+    [ 119, 104, 97, 116, 32, 100, 111, 32, 121, 97, 32, 119, 97, 110, 116, 32, 102, 111, 114, 32,
+      110, 111, 116, 104, 105, 110, 103, 63 ]
+    ≡ [ 175, 69, 210, 227, 118, 72, 64, 49, 97, 127, 120, 210, 181, 138, 107, 27,
+      156, 126, 244, 100, 245, 160, 27, 71, 228, 46, 195, 115, 99, 34, 68, 94,
+      142, 34, 64, 202, 94, 105, 226, 199, 139, 50, 57, 236, 250, 178, 22, 73 ]
+unfolding hmac xor_each sha384 sha512_with bytes_of512 absorb512 compress512 rounds512 schedule512 replicate take
+rfc4231_tc2_sha384 = refl
+rfc5869_tc1_extract : hkdf_extract Hash.Sha256
+    [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 ]
+    [ 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11 ]
+    ≡ [ 7, 119, 9, 54, 44, 46, 50, 223, 13, 220, 63, 13, 196, 123, 186, 99,
+      144, 182, 199, 59, 181, 15, 156, 49, 34, 236, 132, 74, 215, 194, 179, 229 ]
+unfolding hkdf_extract hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate
+rfc5869_tc1_extract = refl
+rfc5869_tc1_expand : hkdf_expand Hash.Sha256
+    [ 7, 119, 9, 54, 44, 46, 50, 223, 13, 220, 63, 13, 196, 123, 186, 99,
+      144, 182, 199, 59, 181, 15, 156, 49, 34, 236, 132, 74, 215, 194, 179, 229 ]
+    [ 240, 241, 242, 243, 244, 245, 246, 247, 248, 249 ]
+    42
+    ≡ [ 60, 178, 95, 37, 250, 172, 213, 122, 144, 67, 79, 100, 208, 54, 47, 42,
+      45, 45, 10, 144, 207, 26, 90, 76, 93, 176, 45, 86, 236, 196, 197, 191,
+      52, 0, 114, 8, 213, 184, 135, 24, 88, 101 ]
+unfolding hkdf_expand hkdf_blocks hkdf_block hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate take
+rfc5869_tc1_expand = refl
+rfc4231_longkey_sha256 : hmac Hash.Sha256 (replicate 65 170) [ 97, 98, 99 ]
+    ≡ [ 16, 46, 188, 124, 235, 157, 255, 9, 229, 167, 116, 19, 163, 205, 103, 56,
+      41, 8, 236, 226, 85, 72, 112, 6, 235, 14, 30, 27, 128, 31, 156, 230 ]
+unfolding hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate
+rfc4231_longkey_sha256 = refl
+rfc5869_tc3_extract : hkdf_extract Hash.Sha256
+    []
+    [ 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11 ]
+    ≡ [ 25, 239, 36, 163, 44, 113, 123, 22, 127, 51, 169, 29, 111, 100, 139, 223,
+      150, 89, 103, 118, 175, 219, 99, 119, 172, 67, 76, 28, 41, 60, 203, 4 ]
+unfolding hkdf_extract hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate
+rfc5869_tc3_extract = refl
+rfc5869_tc3_expand : hkdf_expand Hash.Sha256
+    [ 25, 239, 36, 163, 44, 113, 123, 22, 127, 51, 169, 29, 111, 100, 139, 223,
+      150, 89, 103, 118, 175, 219, 99, 119, 172, 67, 76, 28, 41, 60, 203, 4 ]
+    []
+    42
+    ≡ [ 141, 164, 231, 117, 165, 99, 193, 143, 113, 95, 128, 42, 6, 60, 90, 49,
+      184, 161, 31, 92, 94, 225, 135, 158, 195, 69, 78, 95, 60, 115, 141, 45,
+      157, 32, 19, 149, 250, 164, 182, 26, 150, 200 ]
+unfolding hkdf_expand hkdf_blocks hkdf_block hmac xor_each sha256 bytes_of absorb compress rounds schedule replicate take
+rfc5869_tc3_expand = refl

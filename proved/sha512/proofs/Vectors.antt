@@ -1,0 +1,30 @@
+from Rattle.sha512.specs use absorb, bytes_of, compress, rounds, schedule, sha384, sha512, sha512_with
+from native.List use replicate, take
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+sha512_empty : sha512 []
+    ≡ [ 207, 131, 225, 53, 126, 239, 184, 189, 241, 84, 40, 80, 214, 109, 128, 7,
+      214, 32, 228, 5, 11, 87, 21, 220, 131, 244, 169, 33, 211, 108, 233, 206,
+      71, 208, 209, 60, 93, 133, 242, 176, 255, 131, 24, 210, 135, 126, 236, 47,
+      99, 185, 49, 189, 71, 65, 122, 129, 165, 56, 50, 122, 249, 39, 218, 62 ]
+unfolding sha512 sha512_with bytes_of absorb compress rounds schedule replicate
+sha512_empty = refl
+sha512_abc : sha512 [ 97, 98, 99 ]
+    ≡ [ 221, 175, 53, 161, 147, 97, 122, 186, 204, 65, 115, 73, 174, 32, 65, 49,
+      18, 230, 250, 78, 137, 169, 126, 162, 10, 158, 238, 230, 75, 85, 211, 154,
+      33, 146, 153, 42, 39, 79, 193, 168, 54, 186, 60, 35, 163, 254, 235, 189,
+      69, 77, 68, 35, 100, 60, 232, 14, 42, 154, 201, 79, 165, 76, 164, 159 ]
+unfolding sha512 sha512_with bytes_of absorb compress rounds schedule replicate
+sha512_abc = refl
+sha384_empty : sha384 []
+    ≡ [ 56, 176, 96, 167, 81, 172, 150, 56, 76, 217, 50, 126, 177, 177, 227, 106,
+      33, 253, 183, 17, 20, 190, 7, 67, 76, 12, 199, 191, 99, 246, 225, 218,
+      39, 78, 222, 191, 231, 111, 101, 251, 213, 26, 210, 241, 72, 152, 185, 91 ]
+unfolding sha384 sha512_with bytes_of absorb compress rounds schedule replicate take
+sha384_empty = refl
+sha384_abc : sha384 [ 97, 98, 99 ]
+    ≡ [ 203, 0, 117, 63, 69, 163, 94, 139, 181, 160, 61, 105, 154, 198, 80, 7,
+      39, 44, 50, 171, 14, 222, 209, 99, 26, 139, 96, 90, 67, 255, 91, 237,
+      128, 134, 7, 43, 161, 231, 204, 35, 88, 186, 236, 161, 52, 200, 37, 167 ]
+unfolding sha384 sha512_with bytes_of absorb compress rounds schedule replicate take
+sha384_abc = refl

@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.kdf.crate.given use hkdf-expand-given, hmac-hmac-given
+from Rattle.kdf.specs use hkdf_block, hkdf_expand, pad_key, size_of, xor_each
+from native.List use drop, length, take
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+abbrev pub hmac-hmac {𝓁} : hmac-hmac-given {𝓁, _}
+hmac-hmac = record {
+  loop-byte = λ now.
+      let k0 = pad_key now.hash now.key.now in
+      (now.inner ++ xor_each 54 now.byte-iterator ≡ xor_each 54 k0)
+      × (now.outer ++ xor_each 92 now.byte-iterator ≡ xor_each 92 k0);
+}
+abbrev pub hkdf-expand {𝓁} : hkdf-expand-given {𝓁, _}
+hkdf-expand = record {
+  loop-part = λ now.
+      let size = size_of now.hash in
+      let okm = hkdf_expand now.hash now.key.now now.info.now (length now.args.out.old) in
+      let iter = now.part-iterator in
+      (iter.size ≡ size)
+      × (iter.len ≡ length iter.rest.old)
+      × (now.block ≡ hkdf_block now.hash now.key.now now.info.now now.count)
+      × (0 < length iter.rest.old → now.count * size + length iter.rest.old ≡ length now.args.out.old)
+      × ((iter.rest.new ≡ take (length iter.rest.old) (drop (now.count * size) okm))
+        → now.part-iterator-initial.rest.new ≡ okm);
+}

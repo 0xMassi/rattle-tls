@@ -2,7 +2,7 @@
 
 Private spike: can [Rattle](https://github.com/anthropics/rattle) carry a webclaw fetch path (TCP + TLS + HTTP), and what does it cost in latency?
 
-**Answer so far (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, and opens the same 15 of 18 hard sites. See [Built by Rattle](#built-by-rattle-2026-12-19). One part is proved so far: [SHA-256](#sha-256-proved-2026-12-19).
+**Answer so far (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, and opens the same 15 of 18 hard sites. See [Built by Rattle](#built-by-rattle-2026-12-19). Proved so far: [SHA-256, SHA-384/512, HMAC, and HKDF](#hashes-hmac-and-hkdf-proved-2026-12-19).
 
 ## What Rattle gives us (read 2026-12-18)
 
@@ -155,28 +155,32 @@ Being slow is itself noticed. The unoptimized build took about 0.9 s to finish t
 
 The slow build also showed a bug that the fast one hid: the client read the clock once, so evidence signed a second later looked like it came from the future.
 
-## SHA-256, proved (2026-12-19)
+## Hashes, HMAC, and HKDF, proved (2026-12-19)
 
-`proved/sha256` proves that `digest` returns what FIPS 180-4 defines, for every message shorter than 2^61 bytes (the standard's own limit), however the message is cut into `update` calls. It also proves that no index is out of bounds, no sum overflows, nothing panics and every loop ends. `bazel build //:sha256` accepts it with no axiom.
+`proved/` is a single Bazel workspace with three proved crates covering every hash and key-derivation primitive in TLS 1.3. `bazel build //...` accepts all three with no axiom (5.9 s incremental once `@rattle//library/std` is cached).
 
-- `specs/Lib.antt` is the standard as mathematics: the one file to read to know what is claimed. The checker also runs it on three NIST messages (`proofs/Vectors.antt`) and gets the published digests.
-- `src/lib.rt` is `client/src/sha256.rs` plus contracts. `same.sh` strips the contracts and fails if the two differ.
-- `plant.sh` puts 17 bugs in the code, one at a time: wrong constants, rotations, padding, lengths, byte order. The checker refuses each one, and accepts the unchanged code. A few are refused because a step changed its name, which is a refusal but says less.
+- **`proved/sha256` (`//sha256`):** proves that `digest` returns what FIPS 180-4 defines for every message shorter than 2^61 bytes, however it is split into `update` calls, plus bounds, overflow, no panic, and termination. `proofs/Vectors.antt` checks 3 NIST vectors by `refl`; `plant.sh` plants 17 bugs and rejects all 17.
+- **`proved/sha512` (`//sha512`):** proves `digest_512` and `digest_384` against FIPS 180-4 for every message shorter than 2^125 bytes, plus bounds, overflow, no panic, and termination. All 96 round and initial constants match their prime-root definitions; `proofs/Vectors.antt` checks 4 NIST vectors (`""` and `"abc"` for both SHA-512 and SHA-384) by `refl`; `plant.sh` plants 19 bugs and rejects all 19.
+- **`proved/kdf` (`//kdf`, depends on `//sha256` and `//sha512`):** proves `hash::Hash::{size, digest}`, `hmac::hmac` against RFC 2104 / RFC 4231, and `hkdf::{extract, expand}` against RFC 5869 across all three hashes (`Sha256`, `Sha384`, `Sha512`) for every valid input up to the RFC 5869 output bound (`<= 255 * HashLen`), with no panic and no `u8` counter or slice overflow. `proofs/Vectors.antt` checks 8 RFC 4231 / RFC 5869 vectors (including SHA-384, a >block-size key, and empty salt/info) by `refl`; `plant.sh` plants 17 bugs across `hash.rt`, `hmac.rt`, and `hkdf.rt` and rejects all 17.
+- Each crate's `same.sh` strips Rattle contracts from `src/*.rt` and diffs against `client/src/*.rs` (zero diff on all five files: `sha256.rs`, `sha512.rs`, `hash.rs`, `hmac.rs`, `hkdf.rs`).
 
-On the lab machine, with the repository's folder copied to `~/proof/sha256`:
+On the lab machine, with `proved/` copied to `~/proof/proved`:
 
 ```sh
-bazel run //:sha256.dev     # seconds, once the library is checked; no verdict
-bazel build //:sha256       # the full check; 164 s, of which most is the library
-./plant.sh                  # under a minute
-./same.sh CLIENT_SHA256_RS
+bazel run //sha256:sha256.dev   # seconds once std is cached; no verdict
+bazel run //sha512:sha512.dev
+bazel run //kdf:kdf.dev
+bazel build //...               # the full check across all proved crates
+./sha256/plant.sh && ./sha512/plant.sh && ./kdf/plant.sh
+./sha256/same.sh && ./sha512/same.sh && ./kdf/same.sh
 ```
 
 Limits:
 
-- The client still builds without proofs, from its own copy of the file in the Rust dialect. What is proved is the same text as plain Rattle, where each check the dialect makes at run time is a proof instead. No client executable has a verdict.
+- The client still builds without proofs, from its own copy of the files in the Rust dialect. What is proved is the same text as plain Rattle, where each check the dialect makes at run time is a proof instead. No client executable has a verdict.
+- `hash::digest`, `hmac::hmac`, and `hkdf::{extract, expand}` allocate `Vec`s, so they are proved `#[never_panics]` rather than allocation-free (OOM aborts per Rattle's `Vec` contract).
 - Nothing is said about timing or about wiping secrets from memory.
-- It trusts Rattle's front end and checker, and that `specs/Lib.antt` says what the standard says.
+- It trusts Rattle's front end and checker, and that each `specs/Lib.antt` matches the standard.
 
 ## Sites that judge the client (2026-12-18)
 

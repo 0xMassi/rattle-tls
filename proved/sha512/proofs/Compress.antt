@@ -1,0 +1,114 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Compress ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.sha512.crate.needs use
+    compress-loop-t-init-goal,
+    compress-loop-t-preserved-goal,
+    compress-loop-t-2-preserved-goal,
+    compress-loop-t-3-init-goal,
+    compress-loop-t-3-preserved-goal,
+    compress-returns-goal
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.sha512.crate.proofs.Facts use
+    early, eight, eight_at, late, read, rounds_next, rounds_none, schedule_next, schedule_none, word_is, write_word
+from Rattle.sha512.specs use
+    add, add_each, compress, constants, later_word, round, rounds, schedule, small_sigma0, small_sigma1, word, xor3
+from native.List use length, set, take, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+pub compress-loop-t-init {𝓁} : compress-loop-t-init-goal {𝓁}
+compress-loop-t-init known = (omega, sym (schedule_none known.args.block.now))
+pub compress-loop-t-preserved {𝓁} : compress-loop-t-preserved-goal {𝓁}
+compress-loop-t-preserved known =
+    let block = known.args.block.now in
+    let w = known.loop-t.w in
+    let t = known.loop-t.t in
+    let inside : t < length w = omega only (known.loop-t-test.is, known.ranges-loop-t.w-length) in
+    let bytes = eight_at block (t * 8) known.element-block.is known.element-block-2.is known.element-block-3.is
+        known.element-block-4.is known.element-block-5.is known.element-block-6.is known.element-block-7.is
+        known.element-block-8.is in
+    let value = known.from_be_bytes-w.ensures.value.0 ∙ ap of_big_endian (sym bytes)
+        ∙ sym (early block (schedule t block) t known.loop-t-test.is) in
+    (omega only (known.t.is, known.loop-t-test.is),
+      ap (λ n. take n (set w t known.from_be_bytes-w.result)) known.t.is
+      ∙ write_word w block t known.from_be_bytes-w.result inside known.loop-t.invariant.1 value
+      ∙ ap (λ n. schedule n block) (sym known.t.is))
+pub compress-loop-t-2-preserved {𝓁} : compress-loop-t-2-preserved-goal {𝓁}
+compress-loop-t-2-preserved known =
+    let block = known.args.block.now in
+    let w = known.loop-t-2.w in
+    let t = known.loop-t-2.t in
+    let s = schedule t block in
+    let least = known.loop-t-2.invariant.0 in
+    let same = known.loop-t-2.invariant.2 in
+    let inside : t < length w = omega only (known.loop-t-2-test.is, known.ranges-loop-t-2.w-length) in
+    let w2 = sym (read w s t (t - 2) same (omega only least) known.element-w.is) in
+    let w15 = sym (read w s t (t - 15) same (omega only least) known.element-w-2.is) in
+    let w7 = sym (read w s t (t - 7) same (omega only least) known.element-w-3.is) in
+    let w16 = sym (read w s t (t - 16) same (omega only least) known.element-w-4.is) in
+    let sigma0 : known.sigma0.result ≡ small_sigma0 (word s (t - 15)) =
+      known.sigma0.is
+      ∙ (λ i. xor3 (known.rotate_right.ensures.value i) (known.rotate_right-2.ensures.value i) (known.element-w-2.value / 2 ^ 7))
+      ∙ ap small_sigma0 w15 in
+    let sigma1 : known.sigma1.result ≡ small_sigma1 (word s (t - 2)) =
+      known.sigma1.is
+      ∙ (λ i. xor3 (known.rotate_right-3.ensures.value i) (known.rotate_right-4.ensures.value i) (known.element-w.value / 2 ^ 6))
+      ∙ ap small_sigma1 w2 in
+    let first = known.wrapping_add.ensures.value ∙ (λ i. add (sigma1 i) (w7 i)) in
+    let second = known.wrapping_add-2.ensures.value ∙ (λ i. add (first i) (sigma0 i)) in
+    let value : known.wrapping_add-w.result ≡ later_word s t =
+      known.wrapping_add-w.ensures.value ∙ (λ i. add (second i) (w16 i)) in
+    (omega only (known.t.is, least), omega only (known.t.is, known.loop-t-2-test.is),
+      ap (λ n. take n (set w t known.wrapping_add-w.result)) known.t.is
+      ∙ write_word w block t known.wrapping_add-w.result inside same (value ∙ sym (late block s t least))
+      ∙ ap (λ n. schedule n block) (sym known.t.is))
+pub compress-loop-t-3-init {𝓁} : compress-loop-t-3-init-goal {𝓁}
+compress-loop-t-3-init known =
+    (omega,
+      eight known.args.state known.ranges.state-length known.element-state.is known.element-state-2.is
+        known.element-state-3.is known.element-state-4.is known.element-state-5.is known.element-state-6.is
+        known.element-state-7.is known.element-state-8.is
+      ∙ sym (rounds_none (schedule 80 known.args.block.now) known.args.state))
+pub compress-loop-t-3-preserved {𝓁} : compress-loop-t-3-preserved-goal {𝓁}
+compress-loop-t-3-preserved known =
+    let now = known.loop-t-3 in
+    let t = now.t in
+    let s = schedule 80 known.args.block.now in
+    let before = [ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.h ] in
+    let ended : known.loop-t-2.t ≡ 80 = omega only (known.loop-t-2-test.is, known.loop-t-2.invariant.1) in
+    let all : take 80 known.loop-t-2.w ≡ s =
+      ap (λ n. take n known.loop-t-2.w) (sym ended) ∙ known.loop-t-2.invariant.2
+      ∙ ap (λ n. schedule n known.args.block.now) ended in
+    let k : known.element-value.value ≡ word constants t = sym (word_is constants t known.element-value.is) in
+    let w : known.element-w.value ≡ word s t = sym (read known.loop-t-2.w s 80 t all known.loop-t-3-test.is known.element-w.is) in
+    let sum0 = known.sum0.is ∙ (λ i. xor3 (known.rotate_right-5.ensures.value i) (known.rotate_right-6.ensures.value i) (known.rotate_right-7.ensures.value i)) in
+    let sum1 = known.sum1.is ∙ (λ i. xor3 (known.rotate_right-8.ensures.value i) (known.rotate_right-9.ensures.value i) (known.rotate_right-10.ensures.value i)) in
+    let one = known.wrapping_add-3.ensures.value ∙ (λ i. add now.h (sum1 i)) in
+    let two = known.wrapping_add-4.ensures.value ∙ (λ i. add (one i) (known.choice.is i)) in
+    let three = known.wrapping_add-5.ensures.value ∙ (λ i. add (two i) (k i)) in
+    let temp1 = known.wrapping_add-temp1.ensures.value ∙ (λ i. add (three i) (w i)) in
+    let temp2 = known.wrapping_add-temp2.ensures.value ∙ (λ i. add (sum0 i) (known.majority.is i)) in
+    let new_a = known.wrapping_add-a.ensures.value ∙ (λ i. add (temp1 i) (temp2 i)) in
+    let new_e = known.wrapping_add-e.ensures.value ∙ (λ i. add now.d (temp1 i)) in
+    let turned : [ known.wrapping_add-a.result, now.a, now.b, now.c, known.wrapping_add-e.result, now.e, now.f, now.g ]
+        ≡ round before (word constants t) (word s t) =
+      λ i. [ new_a i, now.a, now.b, now.c, new_e i, now.e, now.f, now.g ] in
+    (omega only (known.t.is, known.loop-t-3-test.is),
+      turned
+      ∙ ap (λ v. round v (word constants t) (word s t)) now.invariant.1
+      ∙ sym (rounds_next t s known.args.state)
+      ∙ ap (λ n. rounds n s known.args.state) (sym known.t.is))
+pub compress-returns {𝓁} : compress-returns-goal {𝓁}
+unfolding compress
+compress-returns known =
+    let now = known.loop-t-3 in
+    let s = schedule 80 known.args.block.now in
+    let ended : now.t ≡ 80 = omega only (known.loop-t-3-test.is, now.invariant.0) in
+    let last = now.invariant.1 ∙ ap (λ n. rounds n s known.args.state) ended in
+    let start = eight known.args.state known.ranges.state-length known.element-state.is known.element-state-2.is
+        known.element-state-3.is known.element-state-4.is known.element-state-5.is known.element-state-6.is
+        known.element-state-7.is known.element-state-8.is in
+    (λ i. [ known.wrapping_add-6.ensures.value i, known.wrapping_add-7.ensures.value i, known.wrapping_add-8.ensures.value i,
+      known.wrapping_add-9.ensures.value i, known.wrapping_add-10.ensures.value i, known.wrapping_add-11.ensures.value i,
+      known.wrapping_add-12.ensures.value i, known.wrapping_add-13.ensures.value i ])
+    ∙ (λ i. add_each (start i) (last i))

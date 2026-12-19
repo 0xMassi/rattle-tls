@@ -1,0 +1,228 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_take, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.sha512.specs use
+    Fed, absorb, block_word, bytes_of, compress, constants, later_word, next_word, padding, round, rounds, schedule, word
+from Rattle.sha512.types use Sha512
+from native.Bool use ltb
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-take, drop_of_length-le, get_elem?, get_or, length, length-append,
+    length-drop, length-replicate, replicate, replicate-append-replicate, set, take, take-append-drop, take-append_of_le, take-take, take_of_length-le
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+or_zero : Option ℕ → ℕ
+or_zero (some x) = x
+or_zero none = 0
+word_at : (xs : List ℕ) (i : ℕ) → word xs i ≡ or_zero (get_elem? xs i)
+unfolding or_zero
+word_at [] _ = refl
+word_at (_ ∷ _) zero = refl
+word_at (_ ∷ xs) (suc i) = word_at xs i
+pub word_is : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → word xs i ≡ x
+unfolding or_zero
+word_is xs i found = word_at xs i ∙ ap or_zero found
+pub read : (w s : List ℕ) (t i : ℕ) {x : ℕ} → take t w ≡ s → i < t → get_elem? w i ≡ some x → word s i ≡ x
+read w s t i same below found = word_is s i (ap (λ l. get_elem? l i) (sym same) ∙ at_take w t i below ∙ found)
+pub four : (xs : List ℕ) (i : ℕ) {a b c d : ℕ}
+    → get_elem? xs i ≡ some a
+    → get_elem? xs (i + 1) ≡ some b
+    → get_elem? xs (i + 2) ≡ some c
+    → get_elem? xs (i + 3) ≡ some d
+    → take 4 (drop i xs) ≡ [ a, b, c, d ]
+four [] _ e _ _ _ = absurd (cc only e)
+four (x ∷ []) zero _ e _ _ = absurd (cc only e)
+four (x ∷ y ∷ []) zero _ _ e _ = absurd (cc only e)
+four (x ∷ y ∷ z ∷ []) zero _ _ _ e = absurd (cc only e)
+four (x ∷ y ∷ z ∷ u ∷ rest) zero p q r s =
+    λ i. [ or_some x (p i), or_some x (q i), or_some x (r i), or_some x (s i) ]
+  where
+    or_some : ℕ → Option ℕ → ℕ
+    or_some _ (some v) = v
+    or_some d none = d
+four (x ∷ xs) (suc i) p q r s = four xs i p (shift 1 q) (shift 2 r) (shift 3 s)
+  where
+    shift : (k : ℕ) {v : ℕ} → get_elem? (x ∷ xs) (suc i + k) ≡ some v → get_elem? xs (i + k) ≡ some v
+    shift k e = ap (get_elem? (x ∷ xs)) (let n : suc (i + k) ≡ suc i + k = omega in n) ∙ e
+pub eight_at : (xs : List ℕ) (i : ℕ) {a b c d e f g h : ℕ}
+    → get_elem? xs i ≡ some a
+    → get_elem? xs (i + 1) ≡ some b
+    → get_elem? xs (i + 2) ≡ some c
+    → get_elem? xs (i + 3) ≡ some d
+    → get_elem? xs (i + 4) ≡ some e
+    → get_elem? xs (i + 5) ≡ some f
+    → get_elem? xs (i + 6) ≡ some g
+    → get_elem? xs (i + 7) ≡ some h
+    → take 8 (drop i xs) ≡ [ a, b, c, d, e, f, g, h ]
+eight_at xs i p0 p1 p2 p3 p4 p5 p6 p7 =
+    let first = four xs i p0 p1 p2 p3 in
+    let second = four xs (i + 4) p4 (shift 1 p5) (shift 2 p6) (shift 3 p7) in
+    let split : take 8 (drop i xs) ≡ take 4 (drop i xs) ++ take 4 (drop (i + 4) xs) =
+      sym (take-append-drop 4 (take 8 (drop i xs)))
+      ∙ (λ j. take-take 4 8 (drop i xs) j ++ (drop-take 4 8 (drop i xs) ∙ ap (take 4) (drop-drop 4 i xs)) j) in
+    split ∙ (λ j. first j ++ second j)
+  where
+    shift : (k : ℕ) {v : ℕ} → get_elem? xs (i + (4 + k)) ≡ some v → get_elem? xs ((i + 4) + k) ≡ some v
+    shift k eq = ap (get_elem? xs) (let n : (i + 4) + k ≡ i + (4 + k) = omega in n) ∙ eq
+pub schedule_next : (t : ℕ) (block : List ℕ)
+    → schedule (t + 1) block ≡ schedule t block ++ [ next_word block (schedule t block) t ]
+unfolding schedule
+schedule_next t block = ap (λ n. schedule n block) (let n : t + 1 ≡ suc t = omega in n)
+pub rounds_next : (t : ℕ) (w state : List ℕ)
+    → rounds (t + 1) w state ≡ round (rounds t w state) (word constants t) (word w t)
+unfolding rounds
+rounds_next t w state = ap (λ n. rounds n w state) (let n : t + 1 ≡ suc t = omega in n)
+pub schedule_none : (block : List ℕ) → schedule 0 block ≡ []
+unfolding schedule
+schedule_none _ = refl
+pub rounds_none : (w state : List ℕ) → rounds 0 w state ≡ state
+unfolding rounds
+rounds_none _ _ = refl
+pub write_word : (w block : List ℕ) (t v : ℕ)
+    → t < length w
+    → take t w ≡ schedule t block
+    → v ≡ next_word block (schedule t block) t
+    → take (t + 1) (set w t v) ≡ schedule (t + 1) block
+write_word w block t v inside before same =
+    written_next w t v inside ∙ (λ i. before i ++ [ same i ]) ∙ sym (schedule_next t block)
+pub early : (block s : List ℕ) (t : ℕ) → t < 16 → next_word block s t ≡ block_word block t
+early block s t h = ap (λ c. cond c (block_word block t) (later_word s t)) (let e : ltb t 16 ≡ true = grind in e)
+pub late : (block s : List ℕ) (t : ℕ) → 16 ≤ t → next_word block s t ≡ later_word s t
+late block s t h = ap (λ c. cond c (block_word block t) (later_word s t)) (let e : ltb t 16 ≡ false = grind in e)
+absorb_last : (n : ℕ) (s m : List ℕ) → absorb (suc n) s m ≡ compress (absorb n s m) (take 128 (drop (n * 128) m))
+unfolding absorb
+absorb_last zero s m = refl
+absorb_last (suc n) s m =
+    absorb_last n (compress s (take 128 m)) (drop 128 m)
+    ∙ ap (λ rest. compress (absorb n (compress s (take 128 m)) (drop 128 m)) (take 128 rest))
+      (drop-drop (n * 128) 128 m ∙ ap (λ k. drop k m) (let e : 128 + n * 128 ≡ suc n * 128 = omega in e))
+absorb_front : (n : ℕ) (s m more : List ℕ) → n * 128 ≤ length m → absorb n s (m ++ more) ≡ absorb n s m
+unfolding absorb
+absorb_front zero _ _ _ _ = refl
+absorb_front (suc n) s m more h =
+    (λ i. absorb n (compress s (take-append_of_le 128 m more (omega only h) i)) (drop-append_of_le 128 m more (omega only h) i))
+    ∙ absorb_front n (compress s (take 128 m)) (drop 128 m) more (omega only (h, length-drop 128 m))
+pub absorb_none : (s m : List ℕ) → absorb 0 s m ≡ s
+unfolding absorb
+absorb_none _ _ = refl
+written : (m : List ℕ) (byte : ℕ) (block : List ℕ) (filled : ℕ)
+    → filled < length block
+    → take filled block ≡ drop (length m / 128 * 128) m
+    → take (filled + 1) (set block filled byte) ≡ drop (length m / 128 * 128) (m ++ [ byte ])
+written m byte block filled inside before =
+    written_next block filled byte inside
+    ∙ ap (λ l. l ++ [ byte ]) before
+    ∙ sym (drop-append_of_le (length m / 128 * 128) m [ byte ] omega)
+pub fed_more : (init m : List ℕ) (byte : ℕ) (old new : Sha512)
+    → length old.block ≡ 128
+    → Fed init m old
+    → ¬ (old.filled + 1 ≡ 128)
+    → new.state ≡ old.state
+    → new.block ≡ set old.block old.filled byte
+    → new.filled ≡ old.filled + 1
+    → Fed init (m ++ [ byte ]) new
+fed_more init m byte old new sized fed open_ state block filled =
+    let longer : length (m ++ [ byte ]) ≡ length m + 1 = length-append m [ byte ] in
+    let count : length m / 128 ≡ length (m ++ [ byte ]) / 128 = omega only (longer, fed.filled, open_) in
+    record {
+      state = state ∙ fed.state ∙ sym (absorb_front (length m / 128) init m [ byte ] omega)
+          ∙ ap (λ n. absorb n init (m ++ [ byte ])) count;
+      block = (λ i. take (filled i) (block i))
+          ∙ written m byte old.block old.filled (omega only (sized, fed.filled)) fed.block
+          ∙ ap (λ n. drop (n * 128) (m ++ [ byte ])) count;
+      filled = omega only (longer, filled, fed.filled, open_);
+    }
+pub fed_full : (init m : List ℕ) (byte : ℕ) (old new : Sha512)
+    → length old.block ≡ 128
+    → length new.block ≡ 128
+    → Fed init m old
+    → old.filled + 1 ≡ 128
+    → new.state ≡ compress old.state (set old.block old.filled byte)
+    → new.block ≡ set old.block old.filled byte
+    → new.filled ≡ 0
+    → Fed init (m ++ [ byte ]) new
+fed_full init m byte old new sized sized_new fed full state block filled =
+    let longer : length (m ++ [ byte ]) ≡ length m + 1 = length-append m [ byte ] in
+    let count : suc (length m / 128) ≡ length (m ++ [ byte ]) / 128 = omega only (longer, fed.filled, full) in
+    let n = length m / 128 in
+    let all = m ++ [ byte ] in
+    let tail = written m byte old.block old.filled (omega only (sized, fed.filled)) fed.block in
+    let whole : set old.block old.filled byte ≡ drop (n * 128) all =
+      sym (take_of_length-le (set old.block old.filled byte) (omega only (ap length block, sized_new, full)))
+      ∙ tail in
+    let short : length (drop (n * 128) all) ≤ 128 = omega only (length-drop (n * 128) all, longer, fed.filled, full) in
+    record {
+      state = state
+          ∙ (λ i. compress ((fed.state ∙ sym (absorb_front n init m [ byte ] omega)) i)
+            ((whole ∙ sym (take_of_length-le (drop (n * 128) all) short)) i))
+          ∙ sym (absorb_last n init all)
+          ∙ ap (λ k. absorb k init all) count;
+      block = ap (λ k. take k new.block) filled
+          ∙ sym (drop_of_length-le all (omega only (longer, fed.filled, full)));
+      filled = omega only (longer, filled, fed.filled, full);
+    }
+pub length-bytes_of : (s : List ℕ) → length (bytes_of s) ≡ length s * 8
+unfolding bytes_of
+length-bytes_of [] = refl
+length-bytes_of (_ ∷ rest) = omega (length-bytes_of rest)
+pub byte_at : (s : List ℕ) (i : ℕ) {x v : ℕ}
+    → get_elem? s (i / 8) ≡ some x
+    → get_elem? (big_endian 8 x) (i % 8) ≡ some v
+    → get_elem? (bytes_of s) i ≡ some v
+unfolding bytes_of or_zero
+byte_at [] _ found _ = absurd (cc only found)
+byte_at (y ∷ rest) i {x} {v} found byte = split (byte_at rest (i - 8)) cases
+  where
+    cases : (i < 8) ⊎ (8 ≤ i)
+    cases = omega
+    split : (get_elem? rest ((i - 8) / 8) ≡ some x
+        → get_elem? (big_endian 8 x) ((i - 8) % 8) ≡ some v
+        → get_elem? (bytes_of rest) (i - 8) ≡ some v)
+        → (i < 8) ⊎ (8 ≤ i) → get_elem? (big_endian 8 y ++ bytes_of rest) i ≡ some v
+    split _ (inl low) =
+        let here : i / 8 ≡ 0 = omega in
+        let same : some y ≡ some x = ap (get_elem? (y ∷ rest)) (sym here) ∙ found in
+        at_front (big_endian 8 y) (bytes_of rest) i low
+        ∙ ap (get_elem? (big_endian 8 y)) (let e : i ≡ i % 8 = omega in e)
+        ∙ ap (λ o. get_elem? (big_endian 8 (or_zero o)) (i % 8)) same
+        ∙ byte
+    split later (inr high) =
+        let there : suc ((i - 8) / 8) ≡ i / 8 = omega in
+        at_back (big_endian 8 y) (bytes_of rest) i (i - 8) omega
+        ∙ later (ap (get_elem? (y ∷ rest)) there ∙ found)
+          (ap (get_elem? (big_endian 8 x)) (let e : (i - 8) % 8 ≡ i % 8 = omega in e) ∙ byte)
+abbrev pub zeros : List ℕ → ℕ
+zeros m = (239 - length m % 128) % 128
+abbrev pub marked : List ℕ → ℕ → List ℕ
+marked m count = m ++ (128 ∷ replicate count 0)
+pub more_zero : (m : List ℕ) (count : ℕ) → marked m count ++ [ 0 ] ≡ marked m (count + 1)
+unfolding replicate
+more_zero m count =
+    append_assoc m (128 ∷ replicate count 0) [ 0 ]
+    ∙ ap (λ l. m ++ (128 ∷ l)) (replicate-append-replicate count 1 0)
+pub no_zero : (m : List ℕ) → m ++ [ 128 ] ≡ marked m 0
+unfolding replicate
+no_zero _ = refl
+pub length-marked : (m : List ℕ) (count : ℕ) → length (marked m count) ≡ length m + (count + 1)
+length-marked m count =
+    length-append m (128 ∷ replicate count 0)
+    ∙ ap (λ n. length m + n) (let e : suc (length (replicate count 0)) ≡ count + 1 = omega only (length-replicate {A = ℕ} count 0) in e)
+pub padded : (m : List ℕ) → marked m (zeros m) ++ big_endian 16 (length m * 8) ≡ m ++ padding (length m)
+padded m = append_assoc m (128 ∷ replicate (zeros m) 0) (big_endian 16 (length m * 8))
+pub eight : (xs : List ℕ) {a b c d e f g h : ℕ}
+    → length xs ≡ 8
+    → get_elem? xs 0 ≡ some a
+    → get_elem? xs 1 ≡ some b
+    → get_elem? xs 2 ≡ some c
+    → get_elem? xs 3 ≡ some d
+    → get_elem? xs 4 ≡ some e
+    → get_elem? xs 5 ≡ some f
+    → get_elem? xs 6 ≡ some g
+    → get_elem? xs 7 ≡ some h
+    → [ a, b, c, d, e, f, g, h ] ≡ xs
+eight xs sized a b c d e f g h =
+    (λ i. sym (four xs 0 a b c d) i ++ sym (four xs 4 e f g h) i)
+    ∙ ap (λ l. take 4 xs ++ l) (take_of_length-le (drop 4 xs) {i = 4} (omega only (length-drop 4 xs, sized)))
+    ∙ take-append-drop 4 xs

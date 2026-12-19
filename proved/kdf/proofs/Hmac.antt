@@ -1,0 +1,122 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hmac ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_xor, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends, equal_clones
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
+from Rattle.kdf.crate.needs use
+    hmac-hmac-digest-2-requires-goal,
+    hmac-hmac-digest-requires-goal,
+    hmac-hmac-loop-byte-init-goal,
+    hmac-hmac-loop-byte-preserved-goal,
+    hmac-hmac-returns-goal
+from Rattle.kdf.crate.proofs.Facts use
+    length-pad_key, length-xor_each, outer_fits, pad_long, pad_short, resize_eq
+from Rattle.kdf.specs use block_size, digest_of, hmac, pad_key, size_of, xor_each
+from Rattle.kdf.types use hash-Hash as Hash
+from native.List use length, length-append, replicate, take
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+not_sha256_block : (h : Hash) (w : ℕ) → ¬ (h ≡ Hash.Sha256) → w ≡ 128 → w ≡ block_size h
+not_sha256_block Hash.Sha256 _ ne _ = absurd (ne refl)
+not_sha256_block Hash.Sha384 _ _ eq = eq
+not_sha256_block Hash.Sha512 _ _ eq = eq
+pub hmac-hmac-loop-byte-init {𝓁} : hmac-hmac-loop-byte-init-goal {𝓁}
+hmac-hmac-loop-byte-init known =
+    let h = known.args.hash in
+    let k = known.args.key.now in
+    let w_eq : known.if-eq.width ≡ block_size h =
+      elim known.if-eq.branch [
+        | inl way ↦
+            let is256 : h ≡ Hash.Sha256 = grind only (known.eq.ensures.value, way.if-eq.is) in
+            way.width-is ∙ ap block_size (sym is256)
+        | inr way ↦
+            not_sha256_block h known.if-eq.width (grind only (known.eq.ensures.value, way.if-eq.is)) way.width-is
+      ] in
+    let resized : known.borrow-resize.new ≡ pad_key h k =
+      resize_eq known.resize.ensures.value
+      ∙ elim known.if-len-width.branch [
+          | inl way ↦
+              let s_eq : known.if-len-width.short ≡ digest_of h k = way.short-is ∙ way.digest-short.ensures.value in
+              (λ i. take (w_eq i) (s_eq i) ++ replicate (w_eq i - length (s_eq i)) 0)
+              ∙ pad_long h k (omega only (w_eq, way.if-len-width.is, known.len.ensures.value))
+          | inr way ↦
+              let s_eq : known.if-len-width.short ≡ k = way.short-is ∙ equal_clones k way.to_vec-short.result way.to_vec-short.ensures.value in
+              (λ i. take (w_eq i) (s_eq i) ++ replicate (w_eq i - length (s_eq i)) 0)
+              ∙ pad_short h k (omega only (w_eq, way.if-len-width.is, known.len.ensures.value))
+        ] in
+    let it_eq : known.into_iter.result ≡ pad_key h k = known.into_iter.ensures.value ∙ resized in
+    (ap (λ l. l ++ xor_each 54 known.into_iter.result) known.new-inner.ensures.value ∙ ap (xor_each 54) it_eq,
+      ap (λ l. l ++ xor_each 92 known.into_iter.result) known.new-outer.ensures.value ∙ ap (xor_each 92) it_eq)
+pub hmac-hmac-loop-byte-preserved {𝓁} : hmac-hmac-loop-byte-preserved-goal {𝓁}
+unfolding xor_each
+hmac-hmac-loop-byte-preserved known =
+    let step = subst (λ r. YieldsFirst known.loop-byte.byte-iterator r known.borrow-next.new)
+      known.in-Some.is known.next.ensures.value.lower in
+    let inner_new = known.push.ensures.value in
+    let outer_new = known.push-2.ensures.value in
+    (ap (λ l. l ++ xor_each 54 known.borrow-next.new) inner_new
+      ∙ append_assoc known.loop-byte.inner [ bit_xor known.in-Some.field-0 54 ] (xor_each 54 known.borrow-next.new)
+      ∙ ap (λ l. known.loop-byte.inner ++ xor_each 54 l) (sym step)
+      ∙ known.loop-byte.invariant.0,
+      ap (λ l. l ++ xor_each 92 known.borrow-next.new) outer_new
+      ∙ append_assoc known.loop-byte.outer [ bit_xor known.in-Some.field-0 92 ] (xor_each 92 known.borrow-next.new)
+      ∙ ap (λ l. known.loop-byte.outer ++ xor_each 92 l) (sym step)
+      ∙ known.loop-byte.invariant.1)
+pub hmac-hmac-digest-requires {𝓁} : hmac-hmac-digest-requires-goal {𝓁}
+unfolding xor_each
+hmac-hmac-digest-requires known =
+    let k0 = pad_key known.args.hash known.args.key.now in
+    let done_it = subst (λ r. YieldsFirst known.loop-byte.byte-iterator r known.borrow-next.new)
+      known.in-None.is known.next.ensures.value.lower in
+    let inner_done : known.loop-byte.inner ≡ xor_each 54 k0 =
+      sym (append-nil known.loop-byte.inner)
+      ∙ ap (λ l. known.loop-byte.inner ++ xor_each 54 l) (sym done_it.0)
+      ∙ known.loop-byte.invariant.0 in
+    let ext : known.borrow-extend_from_slice.new ≡ xor_each 54 k0 ++ known.args.data.now =
+      equal_appends known.extend_from_slice.ensures.value ∙ ap (λ l. l ++ known.args.data.now) inner_done in
+    let deref_eq : known.deref.result.now ≡ xor_each 54 k0 ++ known.args.data.now =
+      known.deref.ensures.value ∙ ext in
+    omega only (known.requires.unnamed-2, ap length deref_eq, length-append (xor_each 54 k0) known.args.data.now,
+      length-xor_each 54 k0, length-pad_key known.args.hash known.args.key.now)
+pub hmac-hmac-digest-2-requires {𝓁} : hmac-hmac-digest-2-requires-goal {𝓁}
+unfolding xor_each
+hmac-hmac-digest-2-requires known =
+    let k0 = pad_key known.args.hash known.args.key.now in
+    let done_it = subst (λ r. YieldsFirst known.loop-byte.byte-iterator r known.borrow-next.new)
+      known.in-None.is known.next.ensures.value.lower in
+    let outer_done : known.loop-byte.outer ≡ xor_each 92 k0 =
+      sym (append-nil known.loop-byte.outer)
+      ∙ ap (λ l. known.loop-byte.outer ++ xor_each 92 l) (sym done_it.0)
+      ∙ known.loop-byte.invariant.1 in
+    let ext : known.borrow-extend_from_slice-2.new ≡ xor_each 92 k0 ++ known.deref-2.result.now =
+      equal_appends known.extend_from_slice-2.ensures.value ∙ ap (λ l. l ++ known.deref-2.result.now) outer_done in
+    let deref_eq : known.deref-3.result.now ≡ xor_each 92 k0 ++ known.digest.result =
+      known.deref-3.ensures.value ∙ ext ∙ ap (λ l. xor_each 92 k0 ++ l) known.deref-2.ensures.value in
+    omega only (outer_fits known.args.hash, ap length deref_eq, length-append (xor_each 92 k0) known.digest.result,
+      length-xor_each 92 k0, length-pad_key known.args.hash known.args.key.now, known.digest.ensures.sized)
+pub hmac-hmac-returns {𝓁} : hmac-hmac-returns-goal {𝓁}
+unfolding hmac xor_each
+hmac-hmac-returns known =
+    let h = known.args.hash in
+    let k = known.args.key.now in
+    let m = known.args.data.now in
+    let k0 = pad_key h k in
+    let done_it = subst (λ r. YieldsFirst known.loop-byte.byte-iterator r known.borrow-next.new)
+      known.in-None.is known.next.ensures.value.lower in
+    let inner_done : known.loop-byte.inner ≡ xor_each 54 k0 =
+      sym (append-nil known.loop-byte.inner)
+      ∙ ap (λ l. known.loop-byte.inner ++ xor_each 54 l) (sym done_it.0)
+      ∙ known.loop-byte.invariant.0 in
+    let outer_done : known.loop-byte.outer ≡ xor_each 92 k0 =
+      sym (append-nil known.loop-byte.outer)
+      ∙ ap (λ l. known.loop-byte.outer ++ xor_each 92 l) (sym done_it.0)
+      ∙ known.loop-byte.invariant.1 in
+    let inner_full : known.deref.result.now ≡ xor_each 54 k0 ++ m =
+      known.deref.ensures.value ∙ equal_appends known.extend_from_slice.ensures.value ∙ ap (λ l. l ++ m) inner_done in
+    let d1 : known.deref-2.result.now ≡ digest_of h (xor_each 54 k0 ++ m) =
+      known.deref-2.ensures.value ∙ known.digest.ensures.value ∙ ap (digest_of h) inner_full in
+    let outer_full : known.deref-3.result.now ≡ xor_each 92 k0 ++ known.deref-2.result.now =
+      known.deref-3.ensures.value ∙ equal_appends known.extend_from_slice-2.ensures.value ∙ ap (λ l. l ++ known.deref-2.result.now) outer_done in
+    known.digest-2.ensures.value ∙ ap (digest_of h) (outer_full ∙ ap (λ l. xor_each 92 k0 ++ l) d1)

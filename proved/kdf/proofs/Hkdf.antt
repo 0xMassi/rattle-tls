@@ -1,0 +1,166 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hkdf ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Sequences.Slice.Chunks use CutsMut
+from Rattle.kdf.crate.needs use
+    hkdf-expand-copy_from_slice-allowed-goal,
+    hkdf-expand-hmac-block-requires-goal,
+    hkdf-expand-index-requires-goal,
+    hkdf-expand-loop-part-init-goal,
+    hkdf-expand-loop-part-preserved-goal,
+    hkdf-expand-overflow_add-count-goal,
+    hkdf-expand-returns-goal,
+    hkdf-extract-returns-goal
+from Rattle.kdf.crate.proofs.Facts use hkdf_step_join, length-hkdf_block, length-hkdf_expand, size_pos
+from Rattle.kdf.specs use block_size, hkdf_block, hkdf_expand, hkdf_extract, hmac, size_of
+from native.List use drop, length, length-append, length-drop, length-take, length-take_of_le, take, take_of_length-le
+from native.Nat use add-mul
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+pub hkdf-extract-returns {𝓁} : hkdf-extract-returns-goal {𝓁}
+unfolding hkdf_extract
+hkdf-extract-returns known = known.hmac.ensures.value
+pub hkdf-expand-loop-part-init {𝓁} : hkdf-expand-loop-part-init-goal {𝓁}
+unfolding hkdf_block
+hkdf-expand-loop-part-init known =
+    let h = known.args.hash in
+    let k = known.args.key.now in
+    let info = known.args.info.now in
+    let len = length known.args.out.old in
+    let okm = hkdf_expand h k info len in
+    let lends = known.chunks_mut.ensures.value in
+    (lends.2 ∙ known.size.ensures.value,
+      lends.3,
+      known.new-block.ensures.value,
+      λ _. omega only (ap (λ m. length m.old) lends.1),
+      λ eq. eq
+        ∙ ap (λ n. take (length known.chunks_mut.result.rest.old) (drop n okm)) (let z : 0 * size_of h ≡ 0 = omega in z)
+        ∙ take_of_length-le okm (omega only (length-hkdf_expand h k info len, ap (λ m. length m.old) lends.1)))
+pub hkdf-expand-overflow_add-count {𝓁} : hkdf-expand-overflow_add-count-goal {𝓁}
+hkdf-expand-overflow_add-count known =
+    let inv = known.loop-part.invariant in
+    let cut = subst (λ r. CutsMut known.loop-part.part-iterator r known.borrow-next.new)
+      known.in-Some.is known.next.ensures.value.lower in
+    let sum = inv.3 cut.0 in
+    let pos = size_pos known.args.hash in
+    grind only (known.requires.unnamed-1, sum, cut.0, pos)
+pub hkdf-expand-hmac-block-requires {𝓁} : hkdf-expand-hmac-block-requires-goal {𝓁}
+unfolding hkdf_block
+hkdf-expand-hmac-block-requires known =
+    let h = known.args.hash in
+    let inv = known.loop-part.invariant in
+    let block_len : length known.loop-part.block ≤ size_of h = block_bound known.loop-part.count inv.2 in
+    let ext = equal_appends known.extend_from_slice.ensures.value in
+    let pushed = known.push.ensures.value ∙ ap (λ l. l ++ [ known.count.result ]) ext in
+    let deref_eq = known.deref.ensures.value ∙ pushed in
+    record {
+      unnamed-1 = known.requires.unnamed-2;
+      unnamed-2 = omega only (known.requires.unnamed-3, block_len, ap length deref_eq,
+        length-append known.loop-part.block known.args.info.now,
+        length-append (known.loop-part.block ++ known.args.info.now) [ known.count.result ]);
+    }
+  where
+    block_bound : (c : ℕ) → known.loop-part.block ≡ hkdf_block known.args.hash known.args.key.now known.args.info.now c
+        → length known.loop-part.block ≤ size_of known.args.hash
+    block_bound zero e = omega only (ap length e)
+    block_bound (suc n) e = omega only (ap length e, length-hkdf_block known.args.hash known.args.key.now known.args.info.now n)
+pub hkdf-expand-index-requires {𝓁} : hkdf-expand-index-requires-goal {𝓁}
+hkdf-expand-index-requires known =
+    let inv = known.loop-part.invariant in
+    let cut = subst (λ r. CutsMut known.loop-part.part-iterator r known.borrow-next.new)
+      known.in-Some.is known.next.ensures.value.lower in
+    let halves = cut.1 in
+    let part_le : length known.in-Some.field-0.old ≤ size_of known.args.hash =
+      omega only (ap length halves.0, length-take known.loop-part.part-iterator.size known.loop-part.part-iterator.rest.old, inv.0) in
+    omega only (known.len.ensures.value, part_le, ap length known.deref-2.ensures.value, known.hmac-block.ensures.sized)
+pub hkdf-expand-copy_from_slice-allowed {𝓁} : hkdf-expand-copy_from_slice-allowed-goal {𝓁}
+hkdf-expand-copy_from_slice-allowed known ne =
+    let inv = known.loop-part.invariant in
+    let cut = subst (λ r. CutsMut known.loop-part.part-iterator r known.borrow-next.new)
+      known.in-Some.is known.next.ensures.value.lower in
+    let halves = cut.1 in
+    let part_le : length known.in-Some.field-0.old ≤ size_of known.args.hash =
+      omega only (ap length halves.0, length-take known.loop-part.part-iterator.size known.loop-part.part-iterator.rest.old, inv.0) in
+    let src_len : length known.index.result.now ≡ length known.in-Some.field-0.old =
+      ap length known.index.ensures.value
+      ∙ length-take_of_le known.len.result known.deref-2.result.now
+          (omega only (known.len.ensures.value, part_le, ap length known.deref-2.ensures.value, known.hmac-block.ensures.sized))
+      ∙ known.len.ensures.value in
+    absurd (ne (sym src_len))
+pub hkdf-expand-loop-part-preserved {𝓁} : hkdf-expand-loop-part-preserved-goal {𝓁}
+unfolding hkdf_block
+hkdf-expand-loop-part-preserved known =
+    let h = known.args.hash in
+    let k = known.args.key.now in
+    let info = known.args.info.now in
+    let len = length known.args.out.old in
+    let s = size_of h in
+    let okm = hkdf_expand h k info len in
+    let inv = known.loop-part.invariant in
+    let cut = subst (λ r. CutsMut known.loop-part.part-iterator r known.borrow-next.new)
+      known.in-Some.is known.next.ensures.value.lower in
+    let halves = cut.1 in
+    let keeps = cut.2 in
+    let iter = known.loop-part.part-iterator in
+    let next_iter = known.borrow-next.new in
+    let rem = length iter.rest.old in
+    let part_old = known.in-Some.field-0.old in
+    let p = length part_old in
+    let sum = inv.3 cut.0 in
+    let ext = equal_appends known.extend_from_slice.ensures.value in
+    let pushed = known.push.ensures.value ∙ ap (λ l. l ++ [ known.count.result ]) ext in
+    let deref_eq = known.deref.ensures.value ∙ pushed in
+    let count_suc : known.count.result ≡ suc known.loop-part.count = omega only known.count.is in
+    let block_eq : known.hmac-block.result ≡ hkdf_block h k info known.count.result =
+      known.hmac-block.ensures.value
+      ∙ ap (hmac h k) (deref_eq ∙ (λ i. (inv.2 i ++ info) ++ [ count_suc i ]))
+      ∙ ap (hkdf_block h k info) (sym count_suc) in
+    let p_is_min : p ≡ length (take s iter.rest.old) =
+      ap length halves.0 ∙ ap (λ m. length (take m iter.rest.old)) inv.0 in
+    let p_le_s : p ≤ s = omega only (p_is_min, length-take s iter.rest.old) in
+    let p_le_rem : p ≤ rem = omega only (p_is_min, length-take s iter.rest.old) in
+    let next_rem : length next_iter.rest.old ≡ rem - p =
+      ap length halves.1 ∙ ap (λ m. length (drop m iter.rest.old)) inv.0 ∙ length-drop s iter.rest.old
+      ∙ omega only (p_is_min, length-take s iter.rest.old) in
+    let part_new : known.in-Some.field-0.new ≡ take p (hkdf_block h k info (suc known.loop-part.count)) =
+      known.end-part
+      ∙ known.copy_from_slice.ensures.value
+      ∙ known.index.ensures.value
+      ∙ ap (λ m. take m known.deref-2.result.now) known.len.ensures.value
+      ∙ ap (take p) (known.deref-2.ensures.value ∙ block_eq ∙ ap (hkdf_block h k info) count_suc) in
+    (keeps.0 ∙ inv.0,
+      keeps.1 inv.1,
+      block_eq,
+      λ next_pos.
+        let p_eq_s : p ≡ s =
+          omega only (next_pos, next_rem, p_is_min, length-take s iter.rest.old) in
+        ap (λ c. c * s + length next_iter.rest.old) known.count.is
+        ∙ omega only (add-mul known.loop-part.count 1 s, sum, next_rem, p_eq_s, p_le_rem),
+      λ tail_eq.
+        let tail : next_iter.rest.new ≡ take (rem - p) (drop ((known.loop-part.count + 1) * s) okm) =
+          tail_eq
+          ∙ (λ i. take (next_rem i) (drop (known.count.is i * s) okm)) in
+        inv.4
+          (halves.2
+          ∙ (λ i. part_new i ++ tail i)
+          ∙ hkdf_step_join h k info len known.loop-part.count p rem sum cut.0 p_le_s p_le_rem
+              (λ lt. omega only (lt, p_is_min, length-take s iter.rest.old))))
+pub hkdf-expand-returns {𝓁} : hkdf-expand-returns-goal {𝓁}
+hkdf-expand-returns known =
+    let h = known.args.hash in
+    let k = known.args.key.now in
+    let info = known.args.info.now in
+    let len = length known.args.out.old in
+    let okm = hkdf_expand h k info len in
+    let inv = known.loop-part.invariant in
+    let ended = subst (λ r. CutsMut known.loop-part.part-iterator r known.borrow-next.new)
+      known.in-None.is known.next.ensures.value.lower in
+    let zero_len : length known.loop-part.part-iterator.rest.old ≡ 0 = ended.0 in
+    let empty_old : known.loop-part.part-iterator.rest.old ≡ [] =
+      sym (take_of_length-le known.loop-part.part-iterator.rest.old (omega only zero_len))
+      ∙ ap (λ m. take m known.loop-part.part-iterator.rest.old) zero_len in
+    known.end-out
+    ∙ ap (λ m. m.new) (sym known.chunks_mut.ensures.value.1)
+    ∙ inv.4
+      (ended.1 ∙ empty_old ∙ sym (ap (λ m. take m (drop (known.loop-part.count * size_of h) okm)) zero_len))

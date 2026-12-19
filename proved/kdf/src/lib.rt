@@ -1,0 +1,9 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+pub use sha256;
+pub use sha512;
+
+pub mod hash;
+pub mod hkdf;
+pub mod hmac;

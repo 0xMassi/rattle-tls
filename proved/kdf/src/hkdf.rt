@@ -1,0 +1,31 @@
+use crate::hash::Hash;
+use crate::hmac::hmac;
+
+#[never_panics]
+pub fn extract(hash: Hash, salt: &[u8], secret: &[u8]) -> Vec<u8>
+    requires { length «salt».now < specs.max_message hash }
+    requires { specs.block_size hash + length «secret».now < specs.max_message hash }
+    ensures { result ≡ specs.hkdf_extract hash «salt».now «secret».now }
+    ensures sized { length result ≡ specs.size_of hash }
+{
+    hmac(hash, salt, secret)
+}
+
+#[never_panics]
+pub fn expand(hash: Hash, key: &[u8], info: &[u8], out: &mut [u8])
+    requires { length «out».old ≤ 255 * specs.size_of hash }
+    requires { length «key».now < specs.max_message hash }
+    requires { specs.block_size hash + specs.size_of hash + length «info».now + 1 < specs.max_message hash }
+    ensures { «out».new ≡ specs.hkdf_expand hash «key».now «info».now (length «out».old) }
+{
+    assert!(out.len() <= 255 * hash.size());
+    let mut block = Vec::new();
+    let mut count = 0u8;
+    for part in out.chunks_mut(hash.size()) {
+        count += 1;
+        block.extend_from_slice(info);
+        block.push(count);
+        block = hmac(hash, key, &block);
+        part.copy_from_slice(&block[..part.len()]);
+    }
+}

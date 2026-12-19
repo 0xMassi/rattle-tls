@@ -15,7 +15,7 @@ plant() {
     return
   fi
   FROM=$1 TO=$2 perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$code"
-  if bazel run //:sha256.dev > plant.log 2>&1; then
+  if bazel run //sha256:sha256.dev > plant.log 2>&1; then
     echo "MISSED: $1 -> $2"
     missed=$((missed + 1))
   else
@@ -42,7 +42,7 @@ plant 'self.filled == 64' 'self.filled == 63'
 plant 'self.state[i / 4].to_be_bytes()' 'self.state[i / 4].to_le_bytes()'
 
 cp "$kept" "$code"
-if bazel run //:sha256.dev > plant.log 2>&1; then echo "unchanged code: accepted"; else echo "unchanged code: REFUSED"; missed=$((missed + 1)); fi
+if bazel run //sha256:sha256.dev > plant.log 2>&1; then echo "unchanged code: accepted"; else echo "unchanged code: REFUSED"; missed=$((missed + 1)); fi
 rm -f plant.log
 echo "$missed missed"
 [ "$missed" = 0 ]

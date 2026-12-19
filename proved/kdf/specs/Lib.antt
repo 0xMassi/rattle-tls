@@ -1,0 +1,50 @@
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.kdf.types use hash-Hash as Hash
+from Rattle.sha256.specs use sha256
+from Rattle.sha512.specs use sha384, sha512
+from native.Bool use ltb
+from native.List use length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+abbrev pub size_of : Hash → ℕ
+size_of Hash.Sha256 = 32
+size_of Hash.Sha384 = 48
+size_of Hash.Sha512 = 64
+abbrev pub block_size : Hash → ℕ
+block_size Hash.Sha256 = 64
+block_size Hash.Sha384 = 128
+block_size Hash.Sha512 = 128
+abbrev pub max_message : Hash → ℕ
+max_message Hash.Sha256 = 2 ^ 61
+max_message Hash.Sha384 = 2 ^ 125
+max_message Hash.Sha512 = 2 ^ 125
+abbrev pub digest_of : Hash → List ℕ → List ℕ
+digest_of Hash.Sha256 m = sha256 m
+digest_of Hash.Sha384 m = sha384 m
+digest_of Hash.Sha512 m = sha512 m
+unfoldable pub xor_each : ℕ → List ℕ → List ℕ
+xor_each _ [] = []
+xor_each mask (b ∷ rest) = bit_xor b mask ∷ xor_each mask rest
+abbrev pub pad_key : Hash → List ℕ → List ℕ
+pad_key h k =
+    let b = block_size h in
+    let k0 = cond (ltb b (length k)) (digest_of h k) k in
+    k0 ++ replicate (b - length k0) 0
+unfoldable pub hmac : Hash → List ℕ → List ℕ → List ℕ
+hmac h k m =
+    let k0 = pad_key h k in
+    let inner = xor_each 54 k0 ++ m in
+    let outer = xor_each 92 k0 ++ digest_of h inner in
+    digest_of h outer
+unfoldable pub hkdf_extract : Hash → List ℕ → List ℕ → List ℕ
+hkdf_extract h salt ikm = hmac h salt ikm
+unfoldable pub hkdf_block : Hash → List ℕ → List ℕ → ℕ → List ℕ
+hkdf_block _ _ _ zero = []
+hkdf_block h prk info (suc n) = hmac h prk (hkdf_block h prk info n ++ info ++ [ suc n ])
+unfoldable pub hkdf_blocks : Hash → List ℕ → List ℕ → ℕ → List ℕ
+hkdf_blocks _ _ _ zero = []
+hkdf_blocks h prk info (suc n) = hkdf_blocks h prk info n ++ hkdf_block h prk info (suc n)
+unfoldable pub hkdf_expand : Hash → List ℕ → List ℕ → ℕ → List ℕ
+hkdf_expand h prk info len =
+    let n = (len + size_of h - 1) / size_of h in
+    take len (hkdf_blocks h prk info n)

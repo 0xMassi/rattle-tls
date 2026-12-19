@@ -1,0 +1,26 @@
+use crate::hash::Hash;
+
+#[never_panics]
+pub fn hmac(hash: Hash, key: &[u8], data: &[u8]) -> Vec<u8>
+    requires { length «key».now < specs.max_message hash }
+    requires { specs.block_size hash + length «data».now < specs.max_message hash }
+    ensures { result ≡ specs.hmac hash «key».now «data».now }
+    ensures sized { length result ≡ specs.size_of hash }
+{
+    let width = if hash == Hash::Sha256 { 64 } else { 128 };
+    let mut short = if key.len() > width {
+        hash.digest(key)
+    } else {
+        key.to_vec()
+    };
+    short.resize(width, 0);
+    let mut inner = Vec::new();
+    let mut outer = Vec::new();
+    for byte in short {
+        inner.push(byte ^ 0x36);
+        outer.push(byte ^ 0x5c);
+    }
+    inner.extend_from_slice(data);
+    outer.extend_from_slice(&hash.digest(&inner));
+    hash.digest(&outer)
+}

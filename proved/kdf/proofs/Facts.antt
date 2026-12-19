@@ -1,0 +1,194 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.core.specs.Traits.Clone use Appends, Equal, or_itself
+from Rattle.kdf.specs use
+    block_size, digest_of, hkdf_block, hkdf_blocks, hkdf_expand, hmac, max_message, pad_key, size_of, xor_each
+from Rattle.kdf.types use hash-Hash as Hash
+from Rattle.sha256.specs use
+    absorb as absorb256, bytes_of as bytes_of256, compress as compress256, initial as initial256, sha256
+from Rattle.sha512.specs use
+    absorb as absorb512, bytes_of as bytes_of512, compress as compress512,
+    initial_384, initial_512, sha384, sha512, sha512_with
+from native.Bool use ltb
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-take, drop_of_length-le, length, length-append,
+    length-drop, length-replicate, length-take, length-take_of_le, replicate, take, take-append-drop,
+    take-append_of_le, take-take, take_of_length-le
+from native.Nat use add-mul, min-eq_left, mul-le-mul_right
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+length-bytes_of256 : (s : List ℕ) → length (bytes_of256 s) ≡ length s * 4
+unfolding bytes_of256
+length-bytes_of256 [] = refl
+length-bytes_of256 (_ ∷ rest) = omega (length-bytes_of256 rest)
+length-absorb256 : (n : ℕ) (s m : List ℕ) → length s ≡ 8 → length (absorb256 n s m) ≡ 8
+unfolding absorb256 compress256
+length-absorb256 zero _ _ h = h
+length-absorb256 (suc n) s m _ = length-absorb256 n (compress256 s (take 64 m)) (drop 64 m) refl
+pub length-sha256 : (m : List ℕ) → length (sha256 m) ≡ 32
+unfolding sha256
+length-sha256 m =
+    length-bytes_of256 _ ∙ ap (λ k. k * 4) (length-absorb256 _ initial256 _ refl)
+length-bytes_of512 : (s : List ℕ) → length (bytes_of512 s) ≡ length s * 8
+unfolding bytes_of512
+length-bytes_of512 [] = refl
+length-bytes_of512 (_ ∷ rest) = omega (length-bytes_of512 rest)
+length-absorb512 : (n : ℕ) (s m : List ℕ) → length s ≡ 8 → length (absorb512 n s m) ≡ 8
+unfolding absorb512 compress512
+length-absorb512 zero _ _ h = h
+length-absorb512 (suc n) s m _ = length-absorb512 n (compress512 s (take 128 m)) (drop 128 m) refl
+length-sha512_with : (init m : List ℕ) → length init ≡ 8 → length (sha512_with init m) ≡ 64
+unfolding sha512_with
+length-sha512_with init m h =
+    length-bytes_of512 _ ∙ ap (λ k. k * 8) (length-absorb512 _ init _ h)
+pub length-sha512 : (m : List ℕ) → length (sha512 m) ≡ 64
+unfolding sha512
+length-sha512 m = length-sha512_with initial_512 m refl
+pub length-sha384 : (m : List ℕ) → length (sha384 m) ≡ 48
+unfolding sha384
+length-sha384 m = length-take_of_le 48 (sha512_with initial_384 m) (omega only (length-sha512_with initial_384 m refl))
+pub length-digest_of : (h : Hash) (m : List ℕ) → length (digest_of h m) ≡ size_of h
+length-digest_of Hash.Sha256 m = length-sha256 m
+length-digest_of Hash.Sha384 m = length-sha384 m
+length-digest_of Hash.Sha512 m = length-sha512 m
+pub length-hmac : (h : Hash) (k m : List ℕ) → length (hmac h k m) ≡ size_of h
+unfolding hmac
+length-hmac h k m = length-digest_of h _
+pub length-xor_each : (mask : ℕ) (xs : List ℕ) → length (xor_each mask xs) ≡ length xs
+unfolding xor_each
+length-xor_each _ [] = refl
+length-xor_each mask (_ ∷ rest) = omega (length-xor_each mask rest)
+pub size_le_block : (h : Hash) → size_of h ≤ block_size h
+size_le_block Hash.Sha256 = omega
+size_le_block Hash.Sha384 = omega
+size_le_block Hash.Sha512 = omega
+pub size_pos : (h : Hash) → 0 < size_of h
+size_pos Hash.Sha256 = omega
+size_pos Hash.Sha384 = omega
+size_pos Hash.Sha512 = omega
+pub outer_fits : (h : Hash) → block_size h + size_of h < max_message h
+outer_fits Hash.Sha256 = omega
+outer_fits Hash.Sha384 = omega
+outer_fits Hash.Sha512 = omega
+pub length-pad_key : (h : Hash) (k : List ℕ) → length (pad_key h k) ≡ block_size h
+length-pad_key h k =
+    let b = block_size h in
+    let k0 = cond (ltb b (length k)) (digest_of h k) k in
+    let fits : length k0 ≤ b = split (ltb b (length k)) refl in
+    length-append k0 (replicate (b - length k0) 0) ∙ omega only (fits, length-replicate {A = ℕ} (b - length k0) 0)
+  where
+    split : (c : _) → ltb (block_size h) (length k) ≡ c → length (cond c (digest_of h k) k) ≤ block_size h
+    split true _ = omega only (length-digest_of h k, size_le_block h)
+    split false e = grind only e
+pub resize_eq : {old originals new : List ℕ}
+    → Appends (or_itself Equal) old originals new → new ≡ old ++ originals
+resize_eq {old = old} {originals = originals} (clones, all, whole) =
+    whole ∙ ap (λ added. old ++ added) (equal_copies originals clones all)
+pub pad_short : (h : Hash) (k : List ℕ) → length k ≤ block_size h
+    → take (block_size h) k ++ replicate (block_size h - length k) 0 ≡ pad_key h k
+pad_short h k le =
+    let b = block_size h in
+    let flag : ltb b (length k) ≡ false = grind only le in
+    ap (λ l. l ++ replicate (b - length k) 0) (take_of_length-le k le)
+    ∙ ap (λ c. let k0 = cond c (digest_of h k) k in k0 ++ replicate (b - length k0) 0) (sym flag)
+pub pad_long : (h : Hash) (k : List ℕ) → block_size h < length k
+    → take (block_size h) (digest_of h k) ++ replicate (block_size h - length (digest_of h k)) 0 ≡ pad_key h k
+pad_long h k gt =
+    let b = block_size h in
+    let flag : ltb b (length k) ≡ true = grind only gt in
+    let fits : length (digest_of h k) ≤ b = omega only (length-digest_of h k, size_le_block h) in
+    ap (λ l. l ++ replicate (b - length (digest_of h k)) 0) (take_of_length-le (digest_of h k) fits)
+    ∙ ap (λ c. let k0 = cond c (digest_of h k) k in k0 ++ replicate (b - length k0) 0) (sym flag)
+pub length-hkdf_block : (h : Hash) (prk info : List ℕ) (n : ℕ) → length (hkdf_block h prk info (suc n)) ≡ size_of h
+unfolding hkdf_block
+length-hkdf_block h prk info n = length-hmac h prk _
+pub length-hkdf_blocks : (h : Hash) (prk info : List ℕ) (n : ℕ) → length (hkdf_blocks h prk info n) ≡ n * size_of h
+unfolding hkdf_blocks
+length-hkdf_blocks h _ _ zero = omega
+length-hkdf_blocks h prk info (suc n) =
+    length-append (hkdf_blocks h prk info n) (hkdf_block h prk info (suc n))
+    ∙ omega only (length-hkdf_blocks h prk info n, length-hkdf_block h prk info n, add-mul n 1 (size_of h))
+pub length-hkdf_expand : (h : Hash) (prk info : List ℕ) (len : ℕ) → length (hkdf_expand h prk info len) ≡ len
+unfolding hkdf_expand
+length-hkdf_expand h prk info len =
+    let s = size_of h in
+    let n = (len + s - 1) / s in
+    let pos = size_pos h in
+    let enough : len ≤ n * s = grind only pos in
+    length-take_of_le len (hkdf_blocks h prk info n) (omega only (enough, length-hkdf_blocks h prk info n))
+pub block_at : (h : Hash) (prk info : List ℕ) (k m : ℕ)
+    → k < m
+    → take (size_of h) (drop (k * size_of h) (hkdf_blocks h prk info m)) ≡ hkdf_block h prk info (suc k)
+unfolding hkdf_blocks
+block_at _ _ _ _ zero lt = absurd (omega only lt)
+block_at h prk info k (suc m) lt = split (block_at h prk info k m) (ltb k m) refl
+  where
+    split : (k < m → take (size_of h) (drop (k * size_of h) (hkdf_blocks h prk info m)) ≡ hkdf_block h prk info (suc k))
+        → (c : _) → ltb k m ≡ c
+        → take (size_of h) (drop (k * size_of h) (hkdf_blocks h prk info m ++ hkdf_block h prk info (suc m)))
+          ≡ hkdf_block h prk info (suc k)
+    split rec true e =
+        let s = size_of h in
+        let prev = hkdf_blocks h prk info m in
+        let last = hkdf_block h prk info (suc m) in
+        let lp = length-hkdf_blocks h prk info m in
+        let k_lt_m : k < m = grind only e in
+        let le_m : k + 1 ≤ m = omega only k_lt_m in
+        let fits : k * s + s ≤ length prev =
+          omega only (lp, mul-le-mul_right s le_m, add-mul k 1 s) in
+        ap (take s) (drop-append_of_le (k * s) prev last (omega only fits))
+        ∙ take-append_of_le s (drop (k * s) prev) last (omega only (fits, length-drop (k * s) prev))
+        ∙ rec k_lt_m
+    split _ false e =
+        let s = size_of h in
+        let prev = hkdf_blocks h prk info m in
+        let last = hkdf_block h prk info (suc m) in
+        let lp = length-hkdf_blocks h prk info m in
+        let eq : k ≡ m = grind only (lt, e) in
+        ap (λ j. take s (drop (j * s) (prev ++ last))) eq
+        ∙ ap (take s) (drop-append_of_le (m * s) prev last (omega only lp) ∙ ap (λ l. l ++ last) (drop_of_length-le prev (omega only lp)))
+        ∙ take_of_length-le last (omega only (length-hkdf_block h prk info m))
+        ∙ ap (λ j. hkdf_block h prk info (suc j)) (sym eq)
+pub hkdf_step_join : (h : Hash) (prk info : List ℕ) (len k p rem : ℕ)
+    → let s = size_of h in
+      let okm = hkdf_expand h prk info len in
+      k * s + rem ≡ len
+    → 0 < rem
+    → p ≤ s
+    → p ≤ rem
+    → ((p < s) → rem ≡ p)
+    → take p (hkdf_block h prk info (suc k)) ++ take (rem - p) (drop ((k + 1) * s) okm)
+      ≡ take rem (drop (k * s) okm)
+unfolding hkdf_expand
+hkdf_step_join h prk info len k p rem sum rem_pos p_le_s p_le_rem full_or_end =
+    let s = size_of h in
+    let n = (len + s - 1) / s in
+    let B = hkdf_blocks h prk info n in
+    let okm = take len B in
+    let pos = size_pos h in
+    let k_lt_n : k < n =
+      let mul_lt : k * s < len = omega only (sum, rem_pos) in
+      grind only (pos, mul_lt) in
+    let front : take p (drop (k * s) okm) ≡ take p (hkdf_block h prk info (suc k)) =
+      ap (take p) (drop-take (k * s) len B)
+      ∙ take-take p (len - k * s) (drop (k * s) B)
+      ∙ ap (λ m. take m (drop (k * s) B)) (min-eq_left (omega only (sum, p_le_rem)))
+      ∙ sym (take-take p s (drop (k * s) B) ∙ ap (λ m. take m (drop (k * s) B)) (min-eq_left p_le_s))
+      ∙ ap (take p) (block_at h prk info k n k_lt_n) in
+    let back : drop p (take rem (drop (k * s) okm)) ≡ take (rem - p) (drop ((k + 1) * s) okm) =
+      drop-take p rem (drop (k * s) okm) ∙ back_tail okm (ltb p s) refl in
+    let split : take rem (drop (k * s) okm) ≡ take p (drop (k * s) okm) ++ drop p (take rem (drop (k * s) okm)) =
+      sym (take-append-drop p (take rem (drop (k * s) okm)))
+      ∙ ap (λ l. l ++ drop p (take rem (drop (k * s) okm)))
+          (take-take p rem (drop (k * s) okm) ∙ ap (λ m. take m (drop (k * s) okm)) (min-eq_left p_le_rem)) in
+    (λ i. sym front i ++ sym back i) ∙ sym split
+  where
+    back_tail : (okm : List ℕ) (c : _) → ltb p (size_of h) ≡ c
+        → take (rem - p) (drop p (drop (k * size_of h) okm)) ≡ take (rem - p) (drop ((k + 1) * size_of h) okm)
+    back_tail okm true e =
+        let z : rem - p ≡ 0 = omega only (full_or_end (grind only e)) in
+        ap (λ m. take m (drop p (drop (k * size_of h) okm))) z ∙ sym (ap (λ m. take m (drop ((k + 1) * size_of h) okm)) z)
+    back_tail okm false e =
+        let p_eq_s : p ≡ size_of h = grind only (p_le_s, e) in
+        ap (take (rem - p)) (drop-drop p (k * size_of h) okm ∙ ap (λ m. drop m okm) (omega only (p_eq_s, add-mul k 1 (size_of h))))

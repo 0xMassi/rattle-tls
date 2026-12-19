@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.sha512.crate.given use compress-given, impl-Sha512-finish-given, impl-Sha512-update-given
+from Rattle.sha512.crate.proofs.Facts use marked, zeros
+from Rattle.sha512.specs use Fed, bytes_of, rounds, schedule
+from native.List use length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+abbrev pub compress {𝓁} : compress-given {𝓁, _}
+compress = record {
+  loop-t = λ now. (now.t ≤ 16) × (take now.t now.w ≡ schedule now.t now.block.now);
+  loop-t-measure = λ now. 16 - now.t;
+  loop-t-2 = λ now. (16 ≤ now.t) × (now.t ≤ 80) × (take now.t now.w ≡ schedule now.t now.block.now);
+  loop-t-2-measure = λ now. 80 - now.t;
+  loop-t-3 = λ now.
+      (now.t ≤ 80)
+      × ([ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.h ]
+        ≡ rounds now.t (schedule 80 now.block.now) now.state);
+  loop-t-3-measure = λ now. 80 - now.t;
+}
+abbrev pub impl-Sha512-update {𝓁} : impl-Sha512-update-given {𝓁, _}
+impl-Sha512-update = record {
+  loop-i = λ now.
+      (now.i ≤ length now.data.now)
+      × (now.self.old.length ≡ now.args.self.old.length)
+      × ((init m : List ℕ) → Fed init m now.args.self.old → Fed init (m ++ take now.i now.data.now) now.self.old);
+  loop-i-measure = λ now. length now.data - now.i;
+}
+abbrev pub impl-Sha512-finish {𝓁} : impl-Sha512-finish-given {𝓁, _}
+impl-Sha512-finish = record {
+  loop-self = λ now.
+      (init m : List ℕ) → Fed init m now.args.self → (count : ℕ) × (count ≤ zeros m) × Fed init (marked m count) now.self;
+  loop-self-measure = λ now. (240 - now.self.filled) % 128;
+  loop-i = λ now.
+      (now.i ≤ 16)
+      × ((init m : List ℕ) → Fed init m now.args.self → Fed init (marked m (zeros m) ++ take now.i now.bits) now.self);
+  loop-i-measure = λ now. 16 - now.i;
+  loop-i-2 = λ now. (now.i ≤ 64) × (take now.i now.out ≡ take now.i (bytes_of now.self.state));
+  loop-i-2-measure = λ now. 64 - now.i;
+}
