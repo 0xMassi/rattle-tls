@@ -1,0 +1,94 @@
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, rotate_right
+from Rattle.sha256.types use Sha256
+from native.Bool use ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+abbrev pub add : ℕ → ℕ → ℕ
+add x y = (x + y) % 2 ^ 32
+abbrev pub rotr : ℕ → ℕ → ℕ
+rotr n x = rotate_right 32 x n
+abbrev pub xor3 : ℕ → ℕ → ℕ → ℕ
+xor3 x y z = bit_xor (bit_xor x y) z
+abbrev pub choice : ℕ → ℕ → ℕ → ℕ
+choice x y z = bit_xor (bit_and x y) (bit_and (2 ^ 32 - 1 - x) z)
+abbrev pub majority : ℕ → ℕ → ℕ → ℕ
+majority x y z = xor3 (bit_and x y) (bit_and x z) (bit_and y z)
+abbrev pub big_sigma0 : ℕ → ℕ
+big_sigma0 x = xor3 (rotr 2 x) (rotr 13 x) (rotr 22 x)
+abbrev pub big_sigma1 : ℕ → ℕ
+big_sigma1 x = xor3 (rotr 6 x) (rotr 11 x) (rotr 25 x)
+abbrev pub small_sigma0 : ℕ → ℕ
+small_sigma0 x = xor3 (rotr 7 x) (rotr 18 x) (x / 2 ^ 3)
+abbrev pub small_sigma1 : ℕ → ℕ
+small_sigma1 x = xor3 (rotr 17 x) (rotr 19 x) (x / 2 ^ 10)
+abbrev pub word : List ℕ → ℕ → ℕ
+word xs i = get_or xs i 0
+abbrev pub constants : List ℕ
+constants =
+    [ 1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993,
+      2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987,
+      1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774,
+      264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+      2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711,
+      113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291,
+      1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411,
+      3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+      430227734, 506948616, 659060556, 883997877, 958139571, 1322822218,
+      1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424,
+      2428436474, 2756734187, 3204031479, 3329325298 ]
+abbrev pub initial : List ℕ
+initial =
+    [ 1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924,
+      528734635, 1541459225 ]
+abbrev pub block_word : List ℕ → ℕ → ℕ
+block_word block t = of_big_endian (take 4 (drop (t * 4) block))
+abbrev pub later_word : List ℕ → ℕ → ℕ
+later_word w t =
+    add (add (add (small_sigma1 (word w (t - 2))) (word w (t - 7))) (small_sigma0 (word w (t - 15))))
+      (word w (t - 16))
+abbrev pub next_word : List ℕ → List ℕ → ℕ → ℕ
+next_word block w t = cond (ltb t 16) (block_word block t) (later_word w t)
+unfoldable pub schedule : ℕ → List ℕ → List ℕ
+schedule zero _ = []
+schedule (suc t) block = schedule t block ++ [ next_word block (schedule t block) t ]
+abbrev pub temp1 : List ℕ → ℕ → ℕ → ℕ
+temp1 v k w =
+    add (add (add (add (word v 7) (big_sigma1 (word v 4))) (choice (word v 4) (word v 5) (word v 6))) k) w
+abbrev pub temp2 : List ℕ → ℕ
+temp2 v = add (big_sigma0 (word v 0)) (majority (word v 0) (word v 1) (word v 2))
+abbrev pub round : List ℕ → ℕ → ℕ → List ℕ
+round v k w =
+    [ add (temp1 v k w) (temp2 v), word v 0, word v 1, word v 2, add (word v 3) (temp1 v k w), word v 4,
+      word v 5, word v 6 ]
+unfoldable pub rounds : ℕ → List ℕ → List ℕ → List ℕ
+rounds zero _ state = state
+rounds (suc t) w state = round (rounds t w state) (word constants t) (word w t)
+abbrev pub add_each : List ℕ → List ℕ → List ℕ
+add_each s v =
+    [ add (word s 0) (word v 0), add (word s 1) (word v 1), add (word s 2) (word v 2),
+      add (word s 3) (word v 3), add (word s 4) (word v 4), add (word s 5) (word v 5),
+      add (word s 6) (word v 6), add (word s 7) (word v 7) ]
+unfoldable pub compress : List ℕ → List ℕ → List ℕ
+compress state block = add_each state (rounds 64 (schedule 64 block) state)
+unfoldable pub absorb : ℕ → List ℕ → List ℕ → List ℕ
+absorb zero state _ = state
+absorb (suc n) state m = absorb n (compress state (take 64 m)) (drop 64 m)
+abbrev pub padding : ℕ → List ℕ
+padding bytes = 128 ∷ replicate ((119 - bytes % 64) % 64) 0 ++ big_endian 8 (bytes * 8)
+unfoldable pub bytes_of : List ℕ → List ℕ
+bytes_of [] = []
+bytes_of (x ∷ rest) = big_endian 4 x ++ bytes_of rest
+unfoldable pub sha256 : List ℕ → List ℕ
+sha256 m =
+    let padded = m ++ padding (length m) in
+    bytes_of (absorb (length padded / 64) initial padded)
+pub record Fed (m : List ℕ) (it : Sha256) : Type 0 where
+  pub state : it.state ≡ absorb (length m / 64) initial m
+  pub block : take it.filled it.block ≡ drop (length m / 64 * 64) m
+  pub filled : it.filled ≡ length m % 64
+pub record Absorbed (m : List ℕ) (it : Sha256) : Type 0 where
+  pub fed : Fed m it
+  pub counted : it.length ≡ length m

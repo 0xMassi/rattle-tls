@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.sha256.crate.given use compress-given, impl-Sha256-finish-given, impl-Sha256-update-given
+from Rattle.sha256.crate.proofs.Facts use marked, zeros
+from Rattle.sha256.specs use Fed, bytes_of, rounds, schedule
+from native.List use length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+abbrev pub compress {𝓁} : compress-given {𝓁, _}
+compress = record {
+  loop-t = λ now. (now.t ≤ 16) × (take now.t now.w ≡ schedule now.t now.block.now);
+  loop-t-measure = λ now. 16 - now.t;
+  loop-t-2 = λ now. (16 ≤ now.t) × (now.t ≤ 64) × (take now.t now.w ≡ schedule now.t now.block.now);
+  loop-t-2-measure = λ now. 64 - now.t;
+  loop-t-3 = λ now.
+      (now.t ≤ 64)
+      × ([ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.h ]
+        ≡ rounds now.t (schedule 64 now.block.now) now.state);
+  loop-t-3-measure = λ now. 64 - now.t;
+}
+abbrev pub impl-Sha256-update {𝓁} : impl-Sha256-update-given {𝓁, _}
+impl-Sha256-update = record {
+  loop-i = λ now.
+      (now.i ≤ length now.data.now)
+      × (now.self.old.length ≡ now.args.self.old.length)
+      × ((m : List ℕ) → Fed m now.args.self.old → Fed (m ++ take now.i now.data.now) now.self.old);
+  loop-i-measure = λ now. length now.data - now.i;
+}
+abbrev pub impl-Sha256-finish {𝓁} : impl-Sha256-finish-given {𝓁, _}
+impl-Sha256-finish = record {
+  loop-self = λ now.
+      (m : List ℕ) → Fed m now.args.self → (count : ℕ) × (count ≤ zeros m) × Fed (marked m count) now.self;
+  loop-self-measure = λ now. (120 - now.self.filled) % 64;
+  loop-i = λ now.
+      (now.i ≤ 8)
+      × ((m : List ℕ) → Fed m now.args.self → Fed (marked m (zeros m) ++ take now.i now.bits) now.self);
+  loop-i-measure = λ now. 8 - now.i;
+  loop-i-2 = λ now. (now.i ≤ 32) × (take now.i now.out ≡ take now.i (bytes_of now.self.state));
+  loop-i-2-measure = λ now. 32 - now.i;
+}

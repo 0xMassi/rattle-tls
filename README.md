@@ -2,7 +2,7 @@
 
 Private spike: can [Rattle](https://github.com/anthropics/rattle) carry a webclaw fetch path (TCP + TLS + HTTP), and what does it cost in latency?
 
-**Answer so far (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, and opens the same 15 of 18 hard sites. No proofs yet. See [Built by Rattle](#built-by-rattle-2026-12-19).
+**Answer so far (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, and opens the same 15 of 18 hard sites. See [Built by Rattle](#built-by-rattle-2026-12-19). One part is proved so far: [SHA-256](#sha-256-proved-2026-12-19).
 
 ## What Rattle gives us (read 2026-12-18)
 
@@ -154,6 +154,29 @@ Hard sites, two tries each:
 Being slow is itself noticed. The unoptimized build took about 0.9 s to finish the handshake under QEMU and 0.6 s more before asking. indeed.com refused it 5 times of 5 and served the rustc build 3 of 3 in the same minutes. The rustc build with the same pauses added was refused 3 of 3, and both builds send a first message of the same structure.
 
 The slow build also showed a bug that the fast one hid: the client read the clock once, so evidence signed a second later looked like it came from the future.
+
+## SHA-256, proved (2026-12-19)
+
+`proved/sha256` proves that `digest` returns what FIPS 180-4 defines, for every message shorter than 2^61 bytes (the standard's own limit), however the message is cut into `update` calls. It also proves that no index is out of bounds, no sum overflows, nothing panics and every loop ends. `bazel build //:sha256` accepts it with no axiom.
+
+- `specs/Lib.antt` is the standard as mathematics: the one file to read to know what is claimed. The checker also runs it on three NIST messages (`proofs/Vectors.antt`) and gets the published digests.
+- `src/lib.rt` is `client/src/sha256.rs` plus contracts. `same.sh` strips the contracts and fails if the two differ.
+- `plant.sh` puts 17 bugs in the code, one at a time: wrong constants, rotations, padding, lengths, byte order. The checker refuses each one, and accepts the unchanged code. A few are refused because a step changed its name, which is a refusal but says less.
+
+On the lab machine, with the repository's folder copied to `~/proof/sha256`:
+
+```sh
+bazel run //:sha256.dev     # seconds, once the library is checked; no verdict
+bazel build //:sha256       # the full check; 164 s, of which most is the library
+./plant.sh                  # under a minute
+./same.sh CLIENT_SHA256_RS
+```
+
+Limits:
+
+- The client still builds without proofs, from its own copy of the file in the Rust dialect. What is proved is the same text as plain Rattle, where each check the dialect makes at run time is a proof instead. No client executable has a verdict.
+- Nothing is said about timing or about wiping secrets from memory.
+- It trusts Rattle's front end and checker, and that `specs/Lib.antt` says what the standard says.
 
 ## Sites that judge the client (2026-12-18)
 

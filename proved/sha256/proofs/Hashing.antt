@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hashing ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.sha256.crate.needs use
+    impl-Sha256-new-returns-goal,
+    impl-Sha256-push-returns-goal,
+    impl-Sha256-update-loop-i-init-goal,
+    impl-Sha256-update-loop-i-preserved-goal,
+    impl-Sha256-update-returns-goal,
+    impl-Sha256-finish-loop-self-init-goal,
+    impl-Sha256-finish-loop-self-preserved-goal,
+    impl-Sha256-finish-loop-i-init-goal,
+    impl-Sha256-finish-loop-i-preserved-goal,
+    impl-Sha256-finish-loop-i-2-preserved-goal,
+    impl-Sha256-finish-returns-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.sha256.crate.proofs.Facts use
+    absorb_none, byte_at, fed_full, fed_more, length-bytes_of, length-marked, marked, more_zero, no_zero, padded, zeros
+from Rattle.sha256.specs use Absorbed, Fed, absorb, bytes_of, initial, padding, sha256
+from native.List use get_elem?, length, length-append, length-set, set, take, take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+pub impl-Sha256-new-returns {𝓁} : impl-Sha256-new-returns-goal {𝓁}
+impl-Sha256-new-returns known =
+    record { fed = record { state = sym (absorb_none initial []); block = refl; filled = refl }; counted = refl }
+pub impl-Sha256-push-returns {𝓁} : impl-Sha256-push-returns-goal {𝓁}
+impl-Sha256-push-returns known m fed =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let ended = known.end-self in
+    elim known.if-filled-eq64.branch [
+      | inl way ↦ fed_full m known.args.byte old new known.ranges.self-block-length
+          (ap (λ it. length it.block) ended ∙ length-set old.block old.filled known.args.byte ∙ known.ranges.self-block-length)
+          fed way.if-filled-eq64.is
+          (ap (λ it. it.state) ended ∙ way.self-state-is ∙ way.compress-state.ensures.value)
+          (ap (λ it. it.block) ended) (ap (λ it. it.filled) ended ∙ way.self-filled-is)
+      | inr way ↦ fed_more m known.args.byte old new known.ranges.self-block-length fed way.if-filled-eq64.is
+          (ap (λ it. it.state) ended ∙ way.self-state-is)
+          (ap (λ it. it.block) ended) (ap (λ it. it.filled) ended ∙ way.self-filled-is)
+    ]
+pub impl-Sha256-update-loop-i-init {𝓁} : impl-Sha256-update-loop-i-init-goal {𝓁}
+impl-Sha256-update-loop-i-init known =
+    (omega, refl, λ m fed. subst (λ l. Fed l known.args.self.old) (sym (append-nil m)) fed)
+pub impl-Sha256-update-loop-i-preserved {𝓁} : impl-Sha256-update-loop-i-preserved-goal {𝓁}
+impl-Sha256-update-loop-i-preserved known =
+    let bytes = known.args.data.now in
+    let i = known.loop-i.i in
+    let longer = λ (m : List ℕ).
+      append_assoc m (take i bytes) [ known.element-data.value ]
+      ∙ ap (λ l. m ++ l) (sym (take_next bytes i known.element-data.is) ∙ ap (λ n. take n bytes) (sym known.i.is)) in
+    (omega only (known.i.is, known.loop-i-test.is, known.len.ensures.value),
+      known.push.ensures.same ∙ known.loop-i.invariant.1,
+      λ m fed. subst (λ l. Fed l known.borrow-push.new) (longer m)
+        (known.push.ensures.value (m ++ take i bytes) (known.loop-i.invariant.2 m fed)))
+pub impl-Sha256-update-returns {𝓁} : impl-Sha256-update-returns-goal {𝓁}
+impl-Sha256-update-returns known m absorbed =
+    let bytes = known.args.data.now in
+    let whole = take_of_length-le bytes (omega only (known.loop-i-test.is, known.len.ensures.value)) in
+    let fed = subst (λ l. Fed (m ++ l) known.loop-i.self) whole (known.loop-i.invariant.2 m absorbed.fed) in
+    subst (Absorbed (m ++ bytes)) (sym known.end-self)
+      (record {
+        fed = record { state = fed.state; block = fed.block; filled = fed.filled };
+        counted = omega only (length-append m bytes, known.loop-i.invariant.1, absorbed.counted, known.len-2.ensures.value);
+      })
+pub impl-Sha256-finish-loop-self-init {𝓁} : impl-Sha256-finish-loop-self-init-goal {𝓁}
+impl-Sha256-finish-loop-self-init known m fed =
+    (0, omega, subst (λ l. Fed l known.borrow-push.new) (no_zero m) (known.push.ensures.value m fed))
+pub impl-Sha256-finish-loop-self-preserved {𝓁} : impl-Sha256-finish-loop-self-preserved-goal {𝓁}
+impl-Sha256-finish-loop-self-preserved known m fed =
+    let got = known.loop-self.invariant m fed in
+    (got.0 + 1,
+      omega only (got.1, got.2.filled, length-marked m got.0, known.loop-self-test.is),
+      subst (λ l. Fed l known.borrow-push-2.new) (more_zero m got.0) (known.push-2.ensures.value (marked m got.0) got.2))
+pub impl-Sha256-finish-loop-i-init {𝓁} : impl-Sha256-finish-loop-i-init-goal {𝓁}
+impl-Sha256-finish-loop-i-init known =
+    (omega, λ m fed.
+      let got = known.loop-self.invariant m fed in
+      let all : got.0 ≡ zeros m = omega only (got.1, got.2.filled, length-marked m got.0, known.loop-self-test.is) in
+      subst (λ l. Fed l known.loop-self.self) (ap (marked m) all ∙ sym (append-nil (marked m (zeros m)))) got.2)
+pub impl-Sha256-finish-loop-i-preserved {𝓁} : impl-Sha256-finish-loop-i-preserved-goal {𝓁}
+impl-Sha256-finish-loop-i-preserved known =
+    let bits = known.to_be_bytes-bits.result in
+    let i = known.loop-i.i in
+    let longer = λ (m : List ℕ).
+      append_assoc m (take i bits) [ known.element-bits.value ]
+      ∙ ap (λ l. m ++ l) (sym (take_next bits i known.element-bits.is) ∙ ap (λ n. take n bits) (sym known.i.is)) in
+    (omega only (known.i.is, known.loop-i-test.is),
+      λ m fed. subst (λ l. Fed l known.borrow-push-3.new) (longer (marked m (zeros m)))
+        (known.push-3.ensures.value (marked m (zeros m) ++ take i bits) (known.loop-i.invariant.1 m fed)))
+pub impl-Sha256-finish-loop-i-2-preserved {𝓁} : impl-Sha256-finish-loop-i-2-preserved-goal {𝓁}
+impl-Sha256-finish-loop-i-2-preserved known =
+    let out = known.loop-i-2.out in
+    let i = known.loop-i-2.i in
+    let state = known.loop-i.self.state in
+    let byte = ap (λ l. get_elem? l (i % 4)) (sym known.to_be_bytes-out.ensures.value) ∙ known.element-value.is in
+    let found = byte_at state i known.element-self-state.is byte in
+    (omega only (known.i.is, known.loop-i-2-test.is),
+      ap (λ n. take n (set out i known.element-value.value)) known.i.is
+      ∙ written_next out i known.element-value.value (omega only (known.loop-i-2-test.is, known.ranges-loop-i-2.out-length))
+      ∙ ap (λ l. l ++ [ known.element-value.value ]) known.loop-i-2.invariant.1
+      ∙ sym (take_next (bytes_of state) i found)
+      ∙ ap (λ n. take n (bytes_of state)) (sym known.i.is))
+pub impl-Sha256-finish-returns {𝓁} : impl-Sha256-finish-returns-goal {𝓁}
+unfolding sha256
+impl-Sha256-finish-returns known m absorbed =
+    let bits = known.to_be_bytes-bits.result in
+    let state = known.loop-i.self.state in
+    let eight_bytes = take_of_length-le bits (omega only (known.loop-i-test.is, known.to_be_bytes-bits.range-length))
+        ∙ known.to_be_bytes-bits.ensures.value ∙ ap (λ n. big_endian 8 (n * 8)) absorbed.counted in
+    let fed = subst (λ l. Fed l known.loop-i.self) (ap (λ l. marked m (zeros m) ++ l) eight_bytes ∙ padded m)
+        (known.loop-i.invariant.1 m absorbed.fed) in
+    sym (take_of_length-le known.loop-i-2.out (omega only (known.loop-i-2-test.is, known.ranges-loop-i-2.out-length)))
+    ∙ known.loop-i-2.invariant.1
+    ∙ take_of_length-le (bytes_of state)
+      (omega only (length-bytes_of state, known.ranges-loop-i.self-state-length, known.loop-i-2-test.is))
+    ∙ ap bytes_of fed.state
