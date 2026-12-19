@@ -2,6 +2,7 @@ use crate::hpack::{Decoder, Encoder};
 use crate::http::{MAX_BODY, MOVES, Response, headers};
 use crate::inflate::unpack;
 use crate::tls::Browser;
+use std::time::{Duration, Instant};
 
 const DATA: u8 = 0;
 const HEADERS_FRAME: u8 = 1;
@@ -23,6 +24,10 @@ const MAX_FRAME: usize = 1 << 14;
 const MAX_BLOCK: usize = 1 << 18;
 const START_WINDOW: u32 = 65535;
 const READ: usize = 8192;
+const YIELD: usize = 1 << 15;
+const BLOCK: usize = 1 << 16;
+const PIPE: usize = 1 << 21;
+const WAIT: Duration = Duration::from_secs(5);
 
 fn windows(browser: Browser) -> (u32, u32) {
     match browser {
@@ -47,7 +52,17 @@ pub struct Exchange {
     pub parting: Vec<u8>,
     head: Vec<u8>,
     ahead: usize,
-    is_counted: [bool; 2],
+    is_body: bool,
+    is_lost: bool,
+    is_dropped: bool,
+    fill: usize,
+    since: usize,
+    run: usize,
+    lost: usize,
+    queue: Vec<usize>,
+    queued: usize,
+    written: usize,
+    last: [Instant; 2],
     buffer: Vec<u8>,
     received: usize,
     is_greeted: bool,
@@ -76,7 +91,17 @@ impl Exchange {
             parting: Vec::new(),
             head: Vec::new(),
             ahead: 0,
-            is_counted: [false; 2],
+            is_body: false,
+            is_lost: false,
+            is_dropped: false,
+            fill: 0,
+            since: 0,
+            run: 0,
+            lost: 0,
+            queue: Vec::new(),
+            queued: 0,
+            written: 0,
+            last: [Instant::now(); 2],
             buffer: Vec::new(),
             received: 0,
             is_greeted: false,
@@ -115,6 +140,7 @@ impl Exchange {
             });
             write_frame(SETTINGS, 0, 0, &settings, &mut out);
             write_frame(WINDOW_UPDATE, 0, 0, &growth.to_be_bytes(), &mut out);
+            self.last[0] = Instant::now();
             self.stream = 1;
         } else {
             self.stream += 2;
@@ -124,6 +150,8 @@ impl Exchange {
         self.length = None;
         self.encoding = String::new();
         self.unreported[1] = 0;
+        self.last[1] = Instant::now();
+        self.is_dropped = false;
 
         let mut block = vec![if is_chrome { 128 } else { 0 }, 0, 0, 0, 255];
         block.extend_from_slice(&self.encoder.start());
@@ -163,8 +191,25 @@ impl Exchange {
         Ok(vec![out])
     }
 
-    fn count(&mut self, piece: &[u8], reply: &mut Vec<u8>) {
-        let mut seen = [0usize; 2];
+    fn count(&mut self, part: &[u8], has_more: bool, reply: &mut Vec<u8>) {
+        let is_chrome = self.browser == Browser::Chrome;
+        let limit = if is_chrome { READ } else { usize::MAX };
+        let mut rest = part;
+        while !rest.is_empty() {
+            let wanted = (limit - self.fill).min(rest.len());
+            self.walk(&rest[..wanted], reply);
+            self.fill += wanted;
+            rest = &rest[wanted..];
+            if self.fill == limit {
+                self.end_read(reply);
+            }
+        }
+        if !has_more || !is_chrome {
+            self.end_read(reply);
+        }
+    }
+
+    fn walk(&mut self, piece: &[u8], reply: &mut Vec<u8>) {
         let mut rest = piece;
         while !rest.is_empty() {
             if self.ahead == 0 {
@@ -173,32 +218,122 @@ impl Exchange {
                 rest = &rest[wanted..];
                 if self.head.len() == 9 {
                     let head = &self.head;
+                    let stream = u32::from_be_bytes([head[5] & 127, head[6], head[7], head[8]]);
                     self.ahead =
                         (head[0] as usize) << 16 | (head[1] as usize) << 8 | head[2] as usize;
-                    let is_body = head[3] == DATA;
-                    self.is_counted = [is_body, is_body && head[4] & END_STREAM == 0];
+                    self.is_body = head[3] == DATA;
+                    self.is_lost = stream != self.stream || self.is_dropped;
                     self.head = Vec::new();
                 }
                 continue;
             }
             let taken = self.ahead.min(rest.len());
-            for level in 0..2usize {
-                if self.is_counted[level] {
-                    seen[level] += taken;
-                }
+            if self.is_body && self.is_lost {
+                self.lost += taken;
+            } else if self.is_body {
+                self.run += taken;
             }
             self.ahead -= taken;
             rest = &rest[taken..];
+            if self.ahead == 0 {
+                self.close(reply);
+            }
         }
+    }
+
+    fn close(&mut self, reply: &mut Vec<u8>) {
+        if self.run > 0 {
+            self.queue.push(self.run);
+            self.queued += self.run;
+            self.run = 0;
+        }
+        if self.lost > 0 {
+            let size = self.lost;
+            self.lost = 0;
+            self.consumed(size, false, reply);
+        }
+    }
+
+    fn end_read(&mut self, reply: &mut Vec<u8>) {
+        self.close(reply);
+        self.since += self.fill;
+        self.fill = 0;
+        if self.browser != Browser::Chrome {
+            self.drain(reply);
+        } else if self.since > YIELD {
+            self.settle(reply);
+        }
+    }
+
+    pub fn settle(&mut self, reply: &mut Vec<u8>) {
+        self.close(reply);
+        self.fill = 0;
+        self.since = 0;
+        if self.queued >= self.room() {
+            self.drain(reply);
+        }
+    }
+
+    fn room(&self) -> usize {
+        BLOCK.min(PIPE - self.written % PIPE)
+    }
+
+    fn drain(&mut self, reply: &mut Vec<u8>) {
+        while self.queued > 0 {
+            let mut left = self.queued;
+            if self.browser == Browser::Chrome {
+                left = left.min(self.room());
+            }
+            self.queued -= left;
+            self.written += left;
+            let mut whole = Vec::new();
+            let mut cut = 0;
+            while left > 0 {
+                if self.queue[0] <= left {
+                    left -= self.queue[0];
+                    whole.push(self.queue.remove(0));
+                } else {
+                    self.queue[0] -= left;
+                    cut = left;
+                    left = 0;
+                }
+            }
+            if cut > 0 {
+                self.consumed(cut, true, reply);
+            }
+            let mut i = whole.len();
+            while i > 0 {
+                i -= 1;
+                self.consumed(whole[i], true, reply);
+            }
+        }
+    }
+
+    fn consumed(&mut self, size: usize, is_live: bool, reply: &mut Vec<u8>) {
         for level in 0..2usize {
-            self.unreported[level] += seen[level];
-            let is_open = level == 0 || !self.is_done;
-            if is_open && seen[level] > 0 && self.unreported[level] > self.patience[level] {
+            if level == 1 && (!is_live || self.is_done) {
+                continue;
+            }
+            self.unreported[level] += size;
+            let is_late = self.browser == Browser::Chrome && self.last[level].elapsed() >= WAIT;
+            if self.unreported[level] > self.patience[level] || is_late {
                 let count = (self.unreported[level] as u32).to_be_bytes();
                 write_frame(WINDOW_UPDATE, 0, level as u32 * self.stream, &count, reply);
                 self.unreported[level] = 0;
+                self.last[level] = Instant::now();
             }
         }
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.queued > 0 || self.fill > 0
+    }
+
+    pub fn idle(&mut self, reply: &mut Vec<u8>) {
+        self.close(reply);
+        self.fill = 0;
+        self.since = 0;
+        self.drain(reply);
     }
 
     pub fn has_started(&self) -> bool {
@@ -208,16 +343,13 @@ impl Exchange {
     pub fn take(
         &mut self,
         part: &[u8],
+        has_more: bool,
         reply: &mut Vec<u8>,
     ) -> Result<Option<Response>, &'static str> {
         let response = self.read(part, reply)?;
-        let size = if self.browser == Browser::Chrome {
-            READ
-        } else {
-            part.len().max(1)
-        };
-        for piece in part.chunks(size) {
-            self.count(piece, reply);
+        self.count(part, has_more, reply);
+        if response.is_some() {
+            self.idle(reply);
         }
         Ok(response)
     }
@@ -423,6 +555,7 @@ impl Exchange {
                 self.response = Some(response);
                 if is_moving && !is_last {
                     write_frame(RESET, 0, self.stream, &[0, 0, 0, 8], &mut self.parting);
+                    self.is_dropped = true;
                     return Ok(true);
                 }
                 self.length = length;
@@ -483,7 +616,7 @@ mod tests {
     }
 
     fn whole(list: &[(u8, u8, u32, &[u8])]) -> Result<Option<Response>, &'static str> {
-        asked(Browser::Safari).take(&frames(list), &mut Vec::new())
+        asked(Browser::Safari).take(&frames(list), false, &mut Vec::new())
     }
 
     fn page(body: &[u8]) -> Result<Option<Response>, &'static str> {
@@ -560,7 +693,7 @@ mod tests {
             let bytes = frames(&list);
             let mut exchange = asked(Browser::Safari);
             for (i, byte) in bytes.iter().enumerate() {
-                let result = exchange.take(&[*byte], &mut Vec::new());
+                let result = exchange.take(&[*byte], false, &mut Vec::new());
                 if i + 1 == bytes.len() {
                     assert_eq!(result, page(body));
                 } else {
@@ -592,7 +725,10 @@ mod tests {
             (6, 1, 0, b"notagain"),
             (4, 1, 0, b""),
         ]);
-        assert_eq!(asked(Browser::Safari).take(&input, &mut reply), Ok(None));
+        assert_eq!(
+            asked(Browser::Safari).take(&input, false, &mut reply),
+            Ok(None)
+        );
         assert_eq!(
             reply,
             b"\0\0\0\x04\x01\0\0\0\0\0\0\x08\x06\x01\0\0\0\x0012345678"
@@ -608,11 +744,13 @@ mod tests {
         }
         let mut reply = Vec::new();
         let mut exchange = asked(Browser::Safari);
-        exchange.take(&frames(&list[..64]), &mut reply).unwrap();
+        exchange
+            .take(&frames(&list[..64]), false, &mut reply)
+            .unwrap();
         assert_eq!(reply.len(), 9);
         reply.clear();
         let mut exchange = asked(Browser::Safari);
-        exchange.take(&frames(&list), &mut reply).unwrap();
+        exchange.take(&frames(&list), false, &mut reply).unwrap();
         assert_eq!(
             reply[9..],
             *b"\0\0\x04\x08\0\0\0\0\0\0\x10\0\0\0\0\x04\x08\0\0\0\0\x01\0\x10\0\0"
@@ -620,7 +758,7 @@ mod tests {
         let mut more = Vec::new();
         write_frame(DATA, 0, 1, &part, &mut more);
         reply.clear();
-        exchange.take(&more, &mut reply).unwrap();
+        exchange.take(&more, false, &mut reply).unwrap();
         assert!(reply.is_empty());
     }
 
@@ -660,14 +798,14 @@ mod tests {
         let mut exchange = asked(Browser::Safari);
         assert!(
             exchange
-                .take(b"HTTP/1.1 400 Bad Request\r\n\r\n", &mut Vec::new())
+                .take(b"HTTP/1.1 400 Bad Request\r\n\r\n", false, &mut Vec::new())
                 .is_err()
         );
         let mut silent = Vec::new();
         write_frame(6, 0, 0, b"12345678", &mut silent);
         assert!(
             asked(Browser::Safari)
-                .take(&silent, &mut Vec::new())
+                .take(&silent, false, &mut Vec::new())
                 .is_err()
         );
     }
@@ -687,14 +825,14 @@ mod tests {
         let sized = [OK, &encode("content-length", "5")[..]].concat();
         let good = frames(&[(1, 4, 1, &sized), (0, 9, 1, b"\x02hello__")]);
         assert_eq!(
-            asked(Browser::Safari).take(&good, &mut Vec::new()),
+            asked(Browser::Safari).take(&good, false, &mut Vec::new()),
             page(b"hello")
         );
         for i in 0..good.len() {
             for flip in 1..=255u8 {
                 let mut damaged = good.clone();
                 damaged[i] ^= flip;
-                let _ = asked(Browser::Safari).take(&damaged, &mut Vec::new());
+                let _ = asked(Browser::Safari).take(&damaged, false, &mut Vec::new());
             }
         }
     }
@@ -740,30 +878,78 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chrome_reopens_each_window_by_itself() {
-        let mut exchange = asked(Browser::Chrome);
-        let mut reply = Vec::new();
-        let mut input = Vec::new();
-        write_frame(SETTINGS, 0, 0, &[], &mut input);
-        write_frame(HEADERS_FRAME, END_HEADERS, 1, OK, &mut input);
-        assert_eq!(exchange.take(&input, &mut reply), Ok(None));
-        assert_eq!(hex(&reply), "000000040100000000");
-        reply.clear();
-        input.clear();
-        write_frame(DATA, 0, 1, &[0; MAX_FRAME], &mut input);
-        for _ in 0..1000 {
-            assert_eq!(exchange.take(&input[..MAX_FRAME], &mut reply), Ok(None));
-            assert_eq!(exchange.take(&input[MAX_FRAME..], &mut reply), Ok(None));
-        }
+    fn reports(reply: &[u8]) -> [Vec<u32>; 2] {
         let mut sent = [Vec::new(), Vec::new()];
         for update in reply.chunks(13) {
             assert_eq!(update[..8], [0, 0, 4, 8, 0, 0, 0, 0]);
             let count = u32::from_be_bytes([update[9], update[10], update[11], update[12]]);
             sent[update[8] as usize].push(count);
         }
-        assert_eq!(sent[1], [3153911, 3153920, 3145737, 3153911, 3153920]);
-        assert_eq!(sent[0], [7872503, 7872512]);
+        sent
+    }
+
+    fn download(size: usize, frames: usize, is_paced: bool) -> [Vec<u32>; 2] {
+        let mut exchange = asked(Browser::Chrome);
+        let mut reply = Vec::new();
+        let mut input = Vec::new();
+        write_frame(SETTINGS, 0, 0, &[], &mut input);
+        write_frame(HEADERS_FRAME, END_HEADERS, 1, OK, &mut input);
+        assert_eq!(exchange.take(&input, false, &mut reply), Ok(None));
+        assert_eq!(hex(&reply), "000000040100000000");
+        reply.clear();
+        input.clear();
+        write_frame(DATA, 0, 1, &vec![0; size], &mut input);
+        for _ in 0..frames {
+            let mut records = input.chunks(MAX_FRAME).peekable();
+            while let Some(record) = records.next() {
+                let has_more = records.peek().is_some();
+                assert_eq!(exchange.take(record, has_more, &mut reply), Ok(None));
+            }
+            if is_paced {
+                exchange.idle(&mut reply);
+            } else {
+                exchange.settle(&mut reply);
+            }
+        }
+        reports(&reply)
+    }
+
+    #[test]
+    fn chrome_reports_what_it_has_read() {
+        let sent = download(16384, 1000, false);
+        assert_eq!(sent[1], [3145737, 3153920, 3153911, 3145737, 3153920]);
+        assert_eq!(sent[0], [7864329, 7872512]);
+        assert_eq!(
+            download(16384, 500, true),
+            [vec![7864329], vec![3145737, 3153920]]
+        );
+        assert_eq!(
+            download(16375, 500, true),
+            [vec![7868192], vec![3152192, 3147456]]
+        );
+        assert_eq!(
+            download(8183, 1000, true),
+            [vec![7872046], vec![3150455, 3150455]]
+        );
+    }
+
+    #[test]
+    fn data_for_a_dropped_stream_still_counts() {
+        let mut exchange = asked(Browser::Chrome);
+        let moved = [encode(":status", "302"), encode("location", "/x")].concat();
+        let mut input = Vec::new();
+        write_frame(SETTINGS, 0, 0, &[], &mut input);
+        write_frame(HEADERS_FRAME, END_HEADERS, 1, &moved, &mut input);
+        let mut reply = Vec::new();
+        assert!(exchange.take(&input, false, &mut reply).unwrap().is_some());
+        exchange.request("a.b", "/x", "", true).unwrap();
+        reply.clear();
+        input.clear();
+        write_frame(DATA, 0, 1, &[0; MAX_FRAME], &mut input);
+        for _ in 0..481 {
+            assert_eq!(exchange.take(&input, false, &mut reply), Ok(None));
+        }
+        assert_eq!(reports(&reply), [vec![7872503], vec![]]);
     }
 
     #[test]
@@ -778,7 +964,7 @@ mod tests {
         write_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, OK, &mut input);
         write_frame(RESET, 0, 1, &[0; 4], &mut input);
         let mut reply = Vec::new();
-        assert_eq!(exchange.take(&input, &mut reply), page(b""));
+        assert_eq!(exchange.take(&input, false, &mut reply), page(b""));
         assert_eq!(hex(&reply), "000000040100000000");
         let cookies = "first=1; second=two";
         let second = exchange
@@ -796,22 +982,22 @@ mod tests {
         write_frame(HEADERS_FRAME, END_HEADERS, 3, &moved, &mut input);
         write_frame(DATA, 0, 3, b"moved", &mut input);
         reply.clear();
-        let response = exchange.take(&input, &mut reply).unwrap().unwrap();
+        let response = exchange.take(&input, false, &mut reply).unwrap().unwrap();
         assert_eq!((response.status, &response.body[..]), (302, &b""[..]));
         assert_eq!(hex(&exchange.parting), "00000403000000000300000008");
         assert!(reply.is_empty());
-        assert_eq!(exchange.take(&[], &mut reply), Ok(None));
+        assert_eq!(exchange.take(&[], false, &mut reply), Ok(None));
         input.clear();
         write_frame(DATA, 0, 5, &[], &mut input);
-        assert!(exchange.take(&input, &mut reply).is_err());
+        assert!(exchange.take(&input, false, &mut reply).is_err());
         let mut exchange = asked(Browser::Chrome);
         input.clear();
         write_frame(SETTINGS, 0, 0, &[0, 1, 0, 1, 0, 0], &mut input);
         write_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, OK, &mut input);
         write_frame(GO_AWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0], &mut input);
-        assert_eq!(exchange.take(&input, &mut reply), page(b""));
+        assert_eq!(exchange.take(&input, false, &mut reply), page(b""));
         assert!(!exchange.is_closing);
-        assert_eq!(exchange.take(&[], &mut reply), Ok(None));
+        assert_eq!(exchange.take(&[], false, &mut reply), Ok(None));
         assert!(exchange.is_closing);
         let third = exchange.request("a.b", "/", "", false).unwrap().concat();
         assert_eq!(hex(&third[9..18]), "80000000ff3fe1ff03");

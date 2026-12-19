@@ -16,6 +16,8 @@ parser.add_argument("--http1", action="store_true")
 parser.add_argument("--close", action="store_true")
 parser.add_argument("--large", type=int, default=0)
 parser.add_argument("--table", type=int)
+parser.add_argument("--frame", type=int, default=16384)
+parser.add_argument("--pause", type=float, default=0)
 arguments = parser.parse_args()
 
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -89,7 +91,7 @@ def large(connection, data):
     while sent < arguments.large:
         allowed = windows(data)
         room = min(65535 + allowed.get(0, 0), allowed.get("start", 65535) + allowed.get(1, 0)) - sent
-        size = min(16384, arguments.large - sent, room)
+        size = min(arguments.frame, arguments.large - sent, room)
         if size <= 0:
             data, alive = receive(connection, data, 5)
             if not alive:
@@ -98,6 +100,7 @@ def large(connection, data):
         sent += size
         connection.sendall(frame(0, sent == arguments.large, 1, b"a" * size))
         data, _ = receive(connection, data, 0.0001)
+        time.sleep(arguments.pause)
     return data
 
 

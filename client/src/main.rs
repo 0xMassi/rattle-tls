@@ -205,20 +205,31 @@ fn has_record(socket: &TcpStream) -> Option<bool> {
     }
 }
 
-fn is_alive(open: &mut Connection) -> bool {
-    let patience = open.socket.read_timeout().ok().flatten();
-    let _ = open.socket.set_read_timeout(Some(Duration::from_millis(2)));
-    let _ = open.socket.peek(&mut [0u8; 1]);
-    if open.socket.set_read_timeout(patience).is_err() {
-        return false;
+fn is_quiet(socket: &TcpStream, wait: u64) -> bool {
+    if wait == 0 {
+        let _ = socket.set_nonblocking(true);
+        let is_quiet = socket.peek(&mut [0u8; 1]).is_err();
+        return socket.set_nonblocking(false).is_ok() && is_quiet;
     }
+    let patience = socket.read_timeout().ok().flatten();
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(wait)));
+    let is_quiet = socket.peek(&mut [0u8; 1]).is_err();
+    let _ = socket.set_read_timeout(patience);
+    is_quiet
+}
+
+fn is_alive(open: &mut Connection) -> bool {
+    is_quiet(&open.socket, 2);
     loop {
         if open.socket.set_nonblocking(true).is_err() {
             return false;
         }
-        let waiting = has_record(&open.socket);
+        let mut waiting = has_record(&open.socket);
         if open.socket.set_nonblocking(false).is_err() {
             return false;
+        }
+        if open.tls.has_more() {
+            waiting = Some(true);
         }
         match waiting {
             None => return false,
@@ -235,7 +246,8 @@ fn is_alive(open: &mut Connection) -> bool {
             (Ok(None), _) => {}
             (Ok(Some(Some(part))), Some(exchange)) => {
                 let mut reply = Vec::new();
-                if exchange.take(&part, &mut reply).is_err() || exchange.is_closing {
+                let has_more = open.tls.has_more();
+                if exchange.take(&part, has_more, &mut reply).is_err() || exchange.is_closing {
                     return false;
                 }
                 if !reply.is_empty() && open.tls.write(&[reply]).is_err() {
@@ -285,7 +297,14 @@ fn fetch(url: &str, visit: &mut Visit, is_redirected: bool) -> Result<(String, R
         let response = match (&mut open.exchange, &part) {
             (Some(exchange), Some(part)) => {
                 let mut reply = Vec::new();
-                let response = exchange.take(part, &mut reply)?;
+                let has_more = open.tls.has_more();
+                let response = exchange.take(part, has_more, &mut reply)?;
+                if response.is_none() && !open.tls.has_record() && is_quiet(&open.socket, 0) {
+                    exchange.settle(&mut reply);
+                    if exchange.is_holding() && is_quiet(&open.socket, 1) {
+                        exchange.idle(&mut reply);
+                    }
+                }
                 if !reply.is_empty() {
                     open.tls.write(&[reply]).map_err(|e| format!("send: {e}"))?;
                 }

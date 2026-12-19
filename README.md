@@ -92,6 +92,7 @@ The reference is Google Chrome 158.0.8127.108 on this Mac, recorded by `bench/ch
 | server sets its header table to 0 | same bytes | same | same |
 | server closes after answering, HTTP/2 | same bytes, both connections | both same, the second resumed | same |
 | server closes after answering, HTTP/1.1 | same bytes, both connections | both same, the second resumed | same |
+| 20 MB download, HTTP/2 | same bytes, all nine read reports included | same | not kept (39 MB) |
 
 "Same hello" means equal once the extensions are sorted and the random parts are left out: Chrome shuffles its extensions and picks new GREASE values, keys and padding for every connection. Over 400 hellos the client's shuffle put each extension first between 17 and 34 times (24 expected), used all 16 GREASE values, and spread the four padding lengths 96, 103, 107 and 94 times. The same comparison run on the Safari profile fails all 32 checks, so the check can fail.
 
@@ -108,9 +109,16 @@ A browser that follows a redirect to the same site does not start over, and neit
 - **A redirect that has not finished is cancelled.** If the redirect's stream is still open when its headers arrive, Chrome sends RST_STREAM with code CANCEL just before the next request. The client does the same, and no longer reads the rest of a redirect's body over HTTP/2.
 - **A closed connection is noticed before it is used.** If the server closed while the client was busy, the client opens a new connection without first sending into the old one. It waits 2 ms for the close to arrive.
 - **Sessions resume.** The session tickets a server sends are kept. A new connection to the same host and port offers the newest one in a `pre_shared_key` extension, placed last as Chrome places it, and the server may then skip its certificate. OpenSSL 3.6.5 and 3.0.13 both accepted the client's offer. A ticket is used once.
-- **Read reports.** Over HTTP/2 a client tells the server how much it has read. Chrome reports once more than half the window is unreported and reads 8,192 bytes at a time, so every report is between half the window and 8,192 bytes more. The client counts the same way.
+- **Read reports.** Over HTTP/2 a client tells the server how much it has read, for the connection and for each stream. On a 20 MB download from the local server, the client sends the same nine reports as Chrome 158, values and order, in three runs out of three on the Mac (`bench/chrome/large-158.txt`).
 
-`bench/chrome/large-158.txt` has the reports for a 20 MB download. Chrome sent the same list in two runs. The client sends the same three stream values in another order (3153911, 3153920, 3145737 where Chrome has 3145737, 3153920, 3153911), and 7872503 where Chrome's first connection report is 7864329. The order depends on where Chrome's reads fall inside each record, which was not worked out.
+The reports follow from how Chrome reads, taken from the Chromium source and then checked against recordings:
+
+- Chrome reads 8,192 decrypted bytes at a time. A read ends early when the bytes fetched from the socket (up to 17,408 at a time) run out at the end of a record, or when a record is only partly there and the socket is empty.
+- Each read's share of a DATA frame waits in a queue. The page loader takes 65,536 bytes from it at a time, less at the end of its 2 MB buffer. It takes them when the queue holds that much and the read loop pauses (the socket is empty, or more than 32,768 bytes were read in one go), or when nothing new has arrived for 1 ms.
+- Bytes count as read when the loader takes them. Within one take, the piece cut from a read counts first and the whole reads after it count last to first.
+- A report goes out once more than half the window is unreported (7,864,320 for the connection, 3,145,728 for a stream), or 5 s after the previous one.
+
+So the reports depend on how the bytes arrive. With 8,183-byte frames and a pause between bursts, the client and Chrome 159 on the lab machine (Linux) sent the same nine reports in three runs each. Without the pause on that machine, Chrome sent a different list in each of six runs and the client's lists were none of them: the values differ by a few thousand bytes at most, and every one is a legal report. Chrome's own network log there shows the same reads and the same order as the client's trace; what differs is when the socket runs empty.
 
 **Still different from Chrome:**
 
@@ -120,6 +128,7 @@ A browser that follows a redirect to the same site does not start over, and neit
 - The first request never reflects the server's settings. A server that sends its settings before the client's first request would get a table-size line from Chrome in that first request, if Chrome reads them in time. Not recorded.
 - Connections are kept for one host and port. Chrome also reuses an HTTP/2 connection for another host with the same certificate and address.
 - The Safari profile still opens one connection per request and never resumes.
+- Read reports match Chrome only when the bytes arrive the same way (see above). Padding in DATA frames is counted when it is read, not when the frame arrives as Chrome does; no server here sent padding. The 5 s rule comes from the source and was seen once in Chrome (a connection report of 6,065,000 on a slow run), never recorded for the client.
 - TCP itself comes from the operating system. The language header is `en-US,en;q=0.9`, set in the recording with `--accept-lang`.
 
 ### Sites that judge the client, as Chrome
@@ -156,9 +165,9 @@ Medians in ms over 10 runs per site and profile, all 160 requests answered 200 (
 
 The runs above use the rustc build on the Mac. On the lab machine, `client/build.sh OUT -O3` builds the same source with Rattle in 1.3 s, with no change for Rattle:
 
-- `client/unit.sh`: 104 tests, 103 return and the one that should panic does.
+- `client/unit.sh`: 105 tests, 104 return and the one that should panic does.
 - `client/test_certificates.sh`: 57 of 57.
-- `bench/chrome/compare.py` against the recorded Chrome: all 32 checks the same, the resumed connection included. The local server there is OpenSSL 3.0.13, which takes the plain X25519 key; the Mac run, with OpenSSL 3.6.5, takes the hybrid one.
+- `bench/chrome/compare.py` against the recorded Chrome: 32 of 33 checks the same, the resumed connection included. The one that differs is the 20 MB download, whose reports depend on the machine: the reference is Chrome on the Mac, and the rustc build sends the same lists as the Rattle build there. The local server there is OpenSSL 3.0.13, which takes the plain X25519 key; the Mac run, with OpenSSL 3.6.5, takes the hybrid one.
 - tls.peet.ws: the same JA4, peetprint and HTTP/2 fingerprint as Chrome.
 - The 8 baseline sites, facebook.com (zstd) and google.com (settings extension, hybrid key) answer 200. httpbingo.org/redirect/3 is followed on one connection, and a 10 MB file from proof.ovh.net arrives whole.
 

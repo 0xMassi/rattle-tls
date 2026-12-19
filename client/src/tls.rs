@@ -28,6 +28,7 @@ const HYBRID: usize = 0x11ec;
 const SETTINGS: usize = 0x44cd;
 const PADDED_HELLO: usize = 512;
 const MAX_TICKETS: usize = 8;
+const CHUNK: usize = 17 * 1024;
 const MAX_LIFE: u32 = 604_800;
 const CIPHERS: [u8; 40] = [
     0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2c, 0xc0, 0x2b, 0xcc, 0xa9, 0xc0, 0x30, 0xc0, 0x2f,
@@ -125,6 +126,8 @@ pub struct Tls<S> {
     pending: Vec<u8>,
     resumption: Option<(Hash, Vec<u8>)>,
     pub tickets: Vec<Ticket>,
+    chunk: Vec<u8>,
+    at: usize,
 }
 
 impl<S: Read + Write> Tls<S> {
@@ -143,6 +146,8 @@ impl<S: Read + Write> Tls<S> {
             pending: Vec::new(),
             resumption: None,
             tickets: Vec::new(),
+            chunk: Vec::new(),
+            at: 0,
         };
         let mut offer = offer.filter(|_| browser == Browser::Chrome);
         let mut transcript = client_hello(browser, host, entropy, None, offer);
@@ -390,13 +395,13 @@ impl<S: Read + Write> Tls<S> {
     fn receive(&mut self) -> Result<(u8, Vec<u8>), TlsError> {
         loop {
             let mut header = [0u8; 5];
-            self.stream.read_exact(&mut header)?;
+            self.pull(&mut header)?;
             let length = number(&header[3..]);
             if length > MAX_PLAIN + 256 {
                 return Err(TlsError::Protocol("record too long"));
             }
             let mut body = vec![0u8; length];
-            self.stream.read_exact(&mut body)?;
+            self.pull(&mut body)?;
             if header[0] == 20 && body == [1] {
                 continue;
             }
@@ -420,6 +425,38 @@ impl<S: Read + Write> Tls<S> {
             }
             return Err(TlsError::Protocol("record without a type"));
         }
+    }
+
+    fn pull(&mut self, out: &mut [u8]) -> Result<(), TlsError> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.at == self.chunk.len() {
+                let mut chunk = vec![0u8; CHUNK];
+                let count = match self.stream.read(&mut chunk) {
+                    Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                    Ok(count) => count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                chunk.truncate(count);
+                self.chunk = chunk;
+                self.at = 0;
+            }
+            let taken = (out.len() - done).min(self.chunk.len() - self.at);
+            out[done..done + taken].copy_from_slice(&self.chunk[self.at..self.at + taken]);
+            done += taken;
+            self.at += taken;
+        }
+        Ok(())
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.at < self.chunk.len()
+    }
+
+    pub fn has_record(&self) -> bool {
+        let rest = &self.chunk[self.at..];
+        rest.len() >= 5 && rest.len() - 5 >= u16::from_be_bytes([rest[3], rest[4]]) as usize
     }
 
     fn seal(&mut self, kind: u8, content: &[u8]) -> Result<Vec<u8>, TlsError> {
@@ -1166,6 +1203,8 @@ mod tests {
             pending: Vec::new(),
             resumption: Some((Hash::Sha256, secret)),
             tickets: Vec::new(),
+            chunk: Vec::new(),
+            at: 0,
         };
         let ticket = b"\x04\0\0\x12\0\0\0\x1e\xfa\xd6\xaa\xc5\x02\0\0\0\x03abc\0\0";
         tls.keep_ticket(ticket).unwrap();
