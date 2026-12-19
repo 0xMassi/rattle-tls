@@ -125,7 +125,26 @@ Medians in ms over 10 runs per site and profile, all 160 requests answered 200 (
 | rust-lang.org | 22.2 | 22.5 | 67.8 | 65.2 |
 | httpbin.org | 122.5 | 123.1 | 357.4 | 362.6 |
 
-**Not built by Rattle yet:** these runs use the rustc build. The lab machine could not be reached, because gcloud on the laptop asks for a new login.
+### Built by Rattle
+
+The runs above use the rustc build on the Mac. On the lab machine, `client/build.sh OUT -O3` builds the same source with Rattle in 1.3 s, with no change for Rattle:
+
+- `client/unit.sh`: 101 tests, 100 return and the one that should panic does.
+- `client/test_certificates.sh`: 57 of 57.
+- `bench/chrome/compare.py` against the recorded Chrome: all 14 checks the same. The local server there is OpenSSL 3.0.13, which takes the plain X25519 key; the Mac run, with OpenSSL 3.6.5, takes the hybrid one.
+- tls.peet.ws: the same JA4, peetprint and HTTP/2 fingerprint as Chrome.
+- The 8 baseline sites, facebook.com (zstd) and google.com (settings extension, hybrid key) answer 200.
+
+From the datacenter with that build, two rounds, same verdict in both (`bench/profiles-rattle.csv`): as Chrome it gets 10 of the 18 sites, as Safari 9.
+
+| site | as Chrome | as Safari |
+|---|---|---|
+| chatgpt, bestbuy, crunchbase, instagram, leboncoin, linkedin, nike, walmart, zalando | page | page |
+| zillow | page | 403 |
+| amazon | 200 with a 3,781-byte page that is not the shop | the same |
+| adidas, etsy, g2, glassdoor, indeed, reuters, ticketmaster | refused | refused |
+
+The Rattle build was not run from home this time.
 
 ## Results (2026-12-18, Linux x86-64, client built by rustc)
 
