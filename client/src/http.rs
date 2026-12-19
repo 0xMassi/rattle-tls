@@ -63,6 +63,7 @@ pub fn headers(browser: Browser, is_redirected: bool) -> Vec<(&'static str, &'st
     out
 }
 
+pub const MOVES: [u16; 5] = [301, 302, 303, 307, 308];
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_DOWNLOAD: u64 = 1 << 24;
 
@@ -72,6 +73,7 @@ pub struct Response {
     pub location: Option<String>,
     pub cookies: Vec<String>,
     pub body: Vec<u8>,
+    pub stays_open: bool,
 }
 
 impl Response {
@@ -241,6 +243,7 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
 
     let mut response = Response {
         status,
+        stays_open: head.starts_with("HTTP/1.1 "),
         ..Response::default()
     };
     let mut length = None;
@@ -260,6 +263,8 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
             is_chunked = value.eq_ignore_ascii_case("chunked");
         } else if name.eq_ignore_ascii_case("content-encoding") {
             encoding = value.to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("connection") {
+            response.stays_open &= !value.eq_ignore_ascii_case("close");
         } else {
             response.note(name, value);
         }
@@ -282,6 +287,7 @@ pub fn parse(received: &[u8], is_closed: bool) -> Result<Option<Response>, &'sta
     } else {
         None
     };
+    response.stays_open &= !is_closed && (is_chunked || length.is_some());
     match body {
         Some(body) => {
             response.body = unpack(&encoding, body, MAX_BODY)?;

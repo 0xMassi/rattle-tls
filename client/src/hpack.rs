@@ -246,29 +246,96 @@ fn number(rest: &mut &[u8], width: u32) -> Option<usize> {
     Some(value)
 }
 
+const START_TABLE: usize = 4096;
+
+pub struct Encoder {
+    table: Vec<(String, String)>,
+    size: usize,
+    limit: usize,
+    lowest: usize,
+    announced: usize,
+}
+
+impl Encoder {
+    pub fn new() -> Encoder {
+        Encoder {
+            table: Vec::new(),
+            size: 0,
+            limit: START_TABLE,
+            lowest: START_TABLE,
+            announced: START_TABLE,
+        }
+    }
+
+    pub fn resize(&mut self, limit: usize) {
+        self.limit = limit;
+        self.lowest = self.lowest.min(limit);
+        self.evict();
+    }
+
+    pub fn start(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.lowest < self.announced || self.limit != self.announced {
+            if self.lowest < self.limit && self.lowest < self.announced {
+                write_number(0x20, 5, self.lowest, &mut out);
+            }
+            write_number(0x20, 5, self.limit, &mut out);
+        }
+        self.lowest = self.limit;
+        self.announced = self.limit;
+        out
+    }
+
+    pub fn encode(&mut self, name: &str, value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut index = 0;
+        for i in 0..STATIC.len() + self.table.len() {
+            let (known, held) = if i < STATIC.len() {
+                STATIC[i]
+            } else {
+                let entry = &self.table[i - STATIC.len()];
+                (entry.0.as_str(), entry.1.as_str())
+            };
+            if known == name && held == value {
+                write_number(0x80, 7, i + 1, &mut out);
+                return out;
+            }
+            if index == 0 && known == name {
+                index = i + 1;
+            }
+        }
+        let is_kept = !name.starts_with(':') || name == ":authority";
+        if is_kept {
+            write_number(0x40, 6, index, &mut out);
+        } else {
+            write_number(0, 4, index, &mut out);
+        }
+        if index == 0 {
+            write_text(name, &mut out);
+        }
+        write_text(value, &mut out);
+        if is_kept {
+            self.size += name.len() + value.len() + 32;
+            self.table
+                .insert(0, (String::from(name), String::from(value)));
+            self.evict();
+        }
+        out
+    }
+
+    fn evict(&mut self) {
+        while self.size > self.limit {
+            let Some(oldest) = self.table.pop() else {
+                return;
+            };
+            self.size -= oldest.0.len() + oldest.1.len() + 32;
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn encode(name: &str, value: &str) -> Vec<u8> {
-    let mut index = 0;
-    for i in 0..STATIC.len() {
-        if STATIC[i] == (name, value) {
-            let mut out = Vec::new();
-            write_number(0x80, 7, i + 1, &mut out);
-            return out;
-        }
-        if index == 0 && STATIC[i].0 == name {
-            index = i + 1;
-        }
-    }
-    let mut out = Vec::new();
-    if name == ":path" {
-        write_number(0, 4, index, &mut out);
-    } else {
-        write_number(0x40, 6, index, &mut out);
-    }
-    if index == 0 {
-        write_text(name, &mut out);
-    }
-    write_text(value, &mut out);
-    out
+    Encoder::new().encode(name, value)
 }
 
 fn write_text(text: &str, out: &mut Vec<u8>) {
@@ -333,8 +400,8 @@ fn write_number(flags: u8, width: u32, value: usize, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Decoder, encode, number};
-    use crate::testing::unhex;
+    use super::{Decoder, Encoder, encode, number};
+    use crate::testing::{hex, unhex};
 
     fn read(decoder: &mut Decoder, block: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -395,6 +462,58 @@ mod tests {
             let headers = Decoder::new().decode(&encode(name, value)).unwrap();
             assert_eq!(headers, [(name.into(), value.into())]);
         }
+    }
+
+    #[test]
+    fn later_requests_point_at_earlier_ones() {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new();
+        let first = [
+            (":method", "GET"),
+            (":authority", "localhost:18450"),
+            (":path", "/start"),
+            ("sec-ch-ua-mobile", "?0"),
+            ("priority", "u=0, i"),
+        ];
+        let mut block = encoder.start();
+        for (name, value) in first {
+            block.extend_from_slice(&encoder.encode(name, value));
+        }
+        assert_eq!(decoder.decode(&block).unwrap().len(), 5);
+        let second = [
+            (":authority", "localhost:18450"),
+            (":path", "/start"),
+            ("sec-ch-ua-mobile", "?0"),
+            ("cookie", "first=1"),
+            ("sec-ch-ua-mobile", "?1"),
+            ("priority", "u=0, i"),
+        ];
+        let mut block = encoder.start();
+        for (name, value) in second {
+            block.extend_from_slice(&encoder.encode(name, value));
+        }
+        assert_eq!(
+            hex(&block),
+            "c0 048461091d89 bf 608594d6213007 7f01023f31 c0".replace(' ', "")
+        );
+        let headers = decoder.decode(&block).unwrap();
+        for i in 0..6usize {
+            assert_eq!(headers[i], (second[i].0.into(), second[i].1.into()));
+        }
+
+        encoder.resize(0);
+        encoder.resize(65536);
+        let mut block = encoder.start();
+        assert_eq!(hex(&block), "203fe1ff03");
+        block.extend_from_slice(&encoder.encode("priority", "u=0, i"));
+        block.extend_from_slice(&encoder.encode("priority", "u=0, i"));
+        assert_eq!(decoder.decode(&block).unwrap().len(), 2);
+        assert_eq!(block[block.len() - 1], 0xbe);
+        assert!(encoder.start().is_empty());
+
+        encoder.resize(40);
+        encoder.encode("a", &"x".repeat(100));
+        assert_eq!((encoder.table.len(), encoder.size), (0, 0));
     }
 
     #[test]

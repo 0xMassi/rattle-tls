@@ -27,6 +27,8 @@ const P256: usize = 23;
 const HYBRID: usize = 0x11ec;
 const SETTINGS: usize = 0x44cd;
 const PADDED_HELLO: usize = 512;
+const MAX_TICKETS: usize = 8;
+const MAX_LIFE: u32 = 604_800;
 const CIPHERS: [u8; 40] = [
     0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2c, 0xc0, 0x2b, 0xcc, 0xa9, 0xc0, 0x30, 0xc0, 0x2f,
     0xcc, 0xa8, 0xc0, 0x0a, 0xc0, 0x09, 0xc0, 0x14, 0xc0, 0x13, 0x00, 0x9d, 0x00, 0x9c, 0x00, 0x35,
@@ -104,6 +106,16 @@ pub struct Identity {
     pub links: Vec<Link>,
     pub staple: Option<Vec<u8>>,
     pub speaks_http2: bool,
+    pub is_resumed: bool,
+}
+
+pub struct Ticket {
+    hash: Hash,
+    secret: Vec<u8>,
+    label: Vec<u8>,
+    mask: u32,
+    pub life: u32,
+    pub age: u32,
 }
 
 pub struct Tls<S> {
@@ -111,6 +123,8 @@ pub struct Tls<S> {
     reading: Option<Keys>,
     writing: Option<Keys>,
     pending: Vec<u8>,
+    resumption: Option<(Hash, Vec<u8>)>,
+    pub tickets: Vec<Ticket>,
 }
 
 impl<S: Read + Write> Tls<S> {
@@ -120,14 +134,21 @@ impl<S: Read + Write> Tls<S> {
         entropy: &Entropy,
         trust: &Trust,
         browser: Browser,
+        offer: Option<&Ticket>,
     ) -> Result<(Tls<S>, Identity), TlsError> {
         let mut tls = Tls {
             stream,
             reading: None,
             writing: None,
             pending: Vec::new(),
+            resumption: None,
+            tickets: Vec::new(),
         };
-        let mut transcript = client_hello(browser, host, entropy, None);
+        let mut offer = offer.filter(|_| browser == Browser::Chrome);
+        let mut transcript = client_hello(browser, host, entropy, None, offer);
+        if let Some(ticket) = offer {
+            bind(&mut transcript, ticket, &[]);
+        }
         tls.send_hello(1, &transcript)?;
         let mut answer = tls.message(&[2])?;
         let mut hello = server_hello(&answer, entropy)?;
@@ -144,7 +165,11 @@ impl<S: Read + Write> Tls<S> {
             transcript = vec![254];
             transcript.extend_from_slice(&prefixed(3, &first));
             transcript.extend_from_slice(&answer);
-            let second = client_hello(browser, host, entropy, Some(&hello.cookie));
+            offer = offer.filter(|ticket| ticket.hash == hash);
+            let mut second = client_hello(browser, host, entropy, Some(&hello.cookie), offer);
+            if let Some(ticket) = offer {
+                bind(&mut second, ticket, &transcript);
+            }
             tls.stream.write_all(&CHANGE_CIPHER)?;
             tls.send_hello(3, &second)?;
             transcript.extend_from_slice(&second);
@@ -159,8 +184,15 @@ impl<S: Read + Write> Tls<S> {
         }
         transcript.extend_from_slice(&answer);
 
+        let key = match offer {
+            Some(ticket) if hello.is_resumed && ticket.hash == hash => Some(&ticket.secret[..]),
+            _ if hello.is_resumed => {
+                return Err(TlsError::Protocol("server resumed what we did not offer"));
+            }
+            _ => None,
+        };
         let shared = hello.agree(entropy)?;
-        let handshake = handshake_secret(hash, &shared);
+        let handshake = handshake_secret(hash, key, &shared);
         let seen = hash.digest(&transcript);
         let client_secret = derive(hash, &handshake, b"c hs traffic", &seen);
         let server_secret = derive(hash, &handshake, b"s hs traffic", &seen);
@@ -172,15 +204,23 @@ impl<S: Read + Write> Tls<S> {
             return Err(TlsError::Protocol("server answered what we did not ask"));
         }
         transcript.extend_from_slice(&extensions);
-        let mut certificates = tls.message(&[11, 25])?;
-        transcript.extend_from_slice(&certificates);
-        if certificates[0] == 25 {
-            certificates = unpack_certificates(&certificates, browser)?;
+        let mut identity = Identity {
+            links: Vec::new(),
+            staple: None,
+            speaks_http2,
+            is_resumed: true,
+        };
+        if key.is_none() {
+            let mut certificates = tls.message(&[11, 25])?;
+            transcript.extend_from_slice(&certificates);
+            if certificates[0] == 25 {
+                certificates = unpack_certificates(&certificates, browser)?;
+            }
+            let proof = tls.message(&[15])?;
+            let seen = hash.digest(&transcript);
+            identity = authenticate(&certificates, &proof, &seen, host, trust)?;
+            transcript.extend_from_slice(&proof);
         }
-        let proof = tls.message(&[15])?;
-        let seen = hash.digest(&transcript);
-        let mut identity = authenticate(&certificates, &proof, &seen, host, trust)?;
-        transcript.extend_from_slice(&proof);
         let expected = finished(hash, &server_secret, &hash.digest(&transcript));
         let finish = tls.message(&[20])?;
         if !equal(&finish[4..], &expected) {
@@ -200,8 +240,12 @@ impl<S: Read + Write> Tls<S> {
             transcript.extend_from_slice(&reply);
         }
         let proof = finished(hash, &client_secret, &hash.digest(&transcript));
-        reply.push(20);
-        reply.extend_from_slice(&prefixed(3, &proof));
+        let mut finish = vec![20];
+        finish.extend_from_slice(&prefixed(3, &proof));
+        reply.extend_from_slice(&finish);
+        transcript.extend_from_slice(&finish);
+        let again = derive(hash, &master, b"res master", &hash.digest(&transcript));
+        tls.resumption = Some((hash, again));
         let mut flight = if is_retry {
             Vec::new()
         } else {
@@ -235,26 +279,71 @@ impl<S: Read + Write> Tls<S> {
 
     pub fn read(&mut self) -> Result<Option<Vec<u8>>, TlsError> {
         loop {
-            let (kind, content) = self.receive()?;
-            match kind {
-                DATA => return Ok(Some(content)),
-                ALERT => {
-                    return match alert(&content) {
-                        TlsError::Alert(0) => Ok(None),
-                        error => Err(error),
-                    };
-                }
-                HANDSHAKE => {
-                    self.pending.extend_from_slice(&content);
-                    while let Some(message) = self.take_message()? {
-                        if message[0] != 4 {
-                            return Err(TlsError::Protocol("unsupported message after handshake"));
-                        }
-                    }
-                }
-                _ => return Err(TlsError::Protocol("unknown content type")),
+            if let Some(part) = self.read_record()? {
+                return Ok(part);
             }
         }
+    }
+
+    pub fn read_record(&mut self) -> Result<Option<Option<Vec<u8>>>, TlsError> {
+        let (kind, content) = self.receive()?;
+        match kind {
+            DATA => Ok(Some(Some(content))),
+            ALERT => match alert(&content) {
+                TlsError::Alert(0) => Ok(Some(None)),
+                error => Err(error),
+            },
+            HANDSHAKE => {
+                self.pending.extend_from_slice(&content);
+                while let Some(message) = self.take_message()? {
+                    if message[0] != 4 {
+                        return Err(TlsError::Protocol("unsupported message after handshake"));
+                    }
+                    self.keep_ticket(&message)?;
+                }
+                Ok(None)
+            }
+            _ => Err(TlsError::Protocol("unknown content type")),
+        }
+    }
+
+    fn keep_ticket(&mut self, message: &[u8]) -> Result<(), TlsError> {
+        let Some((hash, secret)) = self.resumption.clone() else {
+            return Ok(());
+        };
+        let mut reader = Reader {
+            rest: &message[4..],
+        };
+        let life = reader.number(4)? as u32;
+        let mask = reader.number(4)? as u32;
+        let length = reader.number(1)?;
+        let nonce = reader.take(length)?;
+        let length = reader.number(2)?;
+        let label = reader.take(length)?.to_vec();
+        let length = reader.number(2)?;
+        let mut extensions = Reader {
+            rest: reader.take(length)?,
+        };
+        if !reader.rest.is_empty() || label.is_empty() {
+            return Err(TlsError::Protocol("malformed session ticket"));
+        }
+        let mut is_early = false;
+        while !extensions.rest.is_empty() {
+            is_early |= extensions.number(2)? == 42;
+            let length = extensions.number(2)?;
+            extensions.take(length)?;
+        }
+        if life > 0 && !is_early && self.tickets.len() < MAX_TICKETS {
+            self.tickets.push(Ticket {
+                hash,
+                secret: derive(hash, &secret, b"resumption", nonce),
+                label,
+                mask,
+                life: life.min(MAX_LIFE),
+                age: 0,
+            });
+        }
+        Ok(())
     }
 
     fn message(&mut self, kinds: &[u8]) -> Result<Vec<u8>, TlsError> {
@@ -472,14 +561,36 @@ fn prefixed(width: usize, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn client_hello(browser: Browser, host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> {
+fn client_hello(
+    browser: Browser,
+    host: &str,
+    entropy: &Entropy,
+    retry: Option<&[u8]>,
+    offer: Option<&Ticket>,
+) -> Vec<u8> {
     match browser {
-        Browser::Chrome => chrome_hello(host, entropy, retry),
+        Browser::Chrome => chrome_hello(host, entropy, retry, offer),
         Browser::Safari => safari_hello(host, entropy, retry),
     }
 }
 
-fn chrome_hello(host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> {
+fn bind(hello: &mut [u8], ticket: &Ticket, before: &[u8]) {
+    let hash = ticket.hash;
+    let cut = hello.len() - hash.size() - 3;
+    let early = extract(hash, &[], &ticket.secret);
+    let key = derive(hash, &early, b"res binder", &hash.digest(&[]));
+    let mut seen = before.to_vec();
+    seen.extend_from_slice(&hello[..cut]);
+    let proof = finished(hash, &key, &hash.digest(&seen));
+    hello[cut + 3..].copy_from_slice(&proof);
+}
+
+fn chrome_hello(
+    host: &str,
+    entropy: &Entropy,
+    retry: Option<&[u8]>,
+    offer: Option<&Ticket>,
+) -> Vec<u8> {
     let mut dice = Sponge::shake256(&entropy.grease);
     let mut rolls = [0u8; 6];
     dice.squeeze(&mut rolls);
@@ -560,6 +671,15 @@ fn chrome_hello(host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> 
     }
     extensions.extend_from_slice(&last);
     extensions.extend_from_slice(&[0, 1, 0]);
+    if let Some(ticket) = offer {
+        let mut identity = prefixed(2, &ticket.label);
+        identity.extend_from_slice(&ticket.age.wrapping_add(ticket.mask).to_be_bytes());
+        let mut keys = prefixed(2, &identity);
+        let proof = vec![0; ticket.hash.size()];
+        keys.extend_from_slice(&prefixed(2, &prefixed(1, &proof)));
+        extensions.extend_from_slice(&[0, 41]);
+        extensions.extend_from_slice(&prefixed(2, &keys));
+    }
 
     let mut body = vec![3, 3];
     body.extend_from_slice(&entropy.random);
@@ -654,6 +774,7 @@ struct ServerHello {
     group: usize,
     share: Vec<u8>,
     cookie: Vec<u8>,
+    is_resumed: bool,
 }
 
 impl ServerHello {
@@ -707,6 +828,7 @@ fn server_hello(message: &[u8], entropy: &Entropy) -> Result<ServerHello, TlsErr
     let mut share = Vec::new();
     let mut cookie = Vec::new();
     let mut is_tls13 = false;
+    let mut is_resumed = false;
     while !extensions.rest.is_empty() {
         let kind = extensions.number(2)?;
         let length = extensions.number(2)?;
@@ -727,6 +849,11 @@ fn server_hello(message: &[u8], entropy: &Entropy) -> Result<ServerHello, TlsErr
         } else if kind == 44 && is_retry {
             let length = body.number(2)?;
             cookie = body.take(length)?.to_vec();
+        } else if kind == 41 {
+            if is_retry || body.rest != &[0, 0][..] {
+                return Err(TlsError::Protocol("wrong session resumed"));
+            }
+            is_resumed = true;
         }
     }
     if !is_tls13 {
@@ -747,6 +874,7 @@ fn server_hello(message: &[u8], entropy: &Entropy) -> Result<ServerHello, TlsErr
         group,
         share,
         cookie,
+        is_resumed,
     })
 }
 
@@ -832,6 +960,7 @@ fn authenticate(
             links,
             staple,
             speaks_http2: false,
+            is_resumed: false,
         })
     } else {
         Err(TlsError::Protocol("server does not own its certificate"))
@@ -895,8 +1024,8 @@ fn derive(hash: Hash, secret: &[u8], label: &[u8], context: &[u8]) -> Vec<u8> {
     out
 }
 
-fn handshake_secret(hash: Hash, shared: &[u8]) -> Vec<u8> {
-    let early = extract(hash, &[], &vec![0; hash.size()]);
+fn handshake_secret(hash: Hash, key: Option<&[u8]>, shared: &[u8]) -> Vec<u8> {
+    let early = extract(hash, &[], key.unwrap_or(&vec![0; hash.size()]));
     let salt = derive(hash, &early, b"derived", &hash.digest(&[]));
     extract(hash, &salt, shared)
 }
@@ -981,7 +1110,14 @@ mod tests {
             now: 0,
         };
         let stream = Scripted { input, at: 0 };
-        let (tls, _) = Tls::connect(stream, "example.com", &entropy(), &trust, Browser::Safari)?;
+        let (tls, _) = Tls::connect(
+            stream,
+            "example.com",
+            &entropy(),
+            &trust,
+            Browser::Safari,
+            None,
+        )?;
         Ok(tls)
     }
 
@@ -989,7 +1125,7 @@ mod tests {
     fn rfc_8448_key_schedule() {
         let shared = bytes("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
         let hash = bytes("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8");
-        let secret = handshake_secret(Hash::Sha256, &shared);
+        let secret = handshake_secret(Hash::Sha256, None, &shared);
         assert_eq!(
             hex(&secret),
             "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
@@ -1015,6 +1151,62 @@ mod tests {
             hex(&master_secret(Hash::Sha256, &secret)),
             "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
         );
+    }
+
+    #[test]
+    fn tickets_become_keys() {
+        let secret = unhex("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c");
+        let mut tls = Tls {
+            stream: Scripted {
+                input: Vec::new(),
+                at: 0,
+            },
+            reading: None,
+            writing: None,
+            pending: Vec::new(),
+            resumption: Some((Hash::Sha256, secret)),
+            tickets: Vec::new(),
+        };
+        let ticket = b"\x04\0\0\x12\0\0\0\x1e\xfa\xd6\xaa\xc5\x02\0\0\0\x03abc\0\0";
+        tls.keep_ticket(ticket).unwrap();
+        let early = b"\x04\0\0\x1a\0\0\0\x1e\0\0\0\0\x02\0\0\0\x03abc\0\x08\0\x2a\0\x04\0\0\x04\0";
+        tls.keep_ticket(early).unwrap();
+        assert!(tls.keep_ticket(&ticket[..19]).is_err());
+        assert_eq!(tls.tickets.len(), 1);
+        let ticket = &mut tls.tickets[0];
+        assert_eq!(
+            hex(&ticket.secret),
+            "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3"
+        );
+        assert_eq!(
+            hex(&extract(Hash::Sha256, &[], &ticket.secret)),
+            "9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c"
+        );
+        assert_eq!((ticket.life, ticket.mask), (30, 0xfad6aac5));
+        ticket.age = 0x0529553c;
+
+        let plain = chrome_hello("localhost", &entropy(), None, None);
+        let mut ours = chrome_hello("localhost", &entropy(), None, Some(ticket));
+        let offer = b"\0\x29\0\x2e\0\x09\0\x03abc\0\0\0\x01\0\x21\x20";
+        let cut = plain.len() + offer.len();
+        assert_eq!(ours.len(), cut + 32);
+        assert_eq!(ours[plain.len()..cut], offer[..]);
+        assert_eq!(ours[cut..], [0; 32]);
+        bind(&mut ours, ticket, &[]);
+        let key = derive(
+            Hash::Sha256,
+            &extract(Hash::Sha256, &[], &ticket.secret),
+            b"res binder",
+            &Hash::Sha256.digest(&[]),
+        );
+        assert_eq!(
+            hex(&key),
+            "69fe131a3bbad5d63c64eebcc30e395b9d8107726a13d074e389dbc8a4e47256"
+        );
+        let mut again = ours.clone();
+        bind(&mut again, ticket, b"x");
+        assert_ne!(ours[cut..], again[cut..]);
+        assert_eq!(ours[9..cut], again[9..cut]);
     }
 
     #[test]
@@ -1140,8 +1332,8 @@ mod tests {
         let second = unhex(
             "0100032c03035bffe4b8018294834314cebaf3fd87c4d88256a93d6f96450b81501271cd73fc20f82fa378625f6aed1dac5dec40323f11220fcc6a5d1096f401f2185968f1254100209a9a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f0035010002c34a4a00000010000e000c02683208687474702f312e3100120000000d001a0018aaaa090409050906040308040401050308050501080606010033004700450017004104deda273e5e00f6566f1bf199c9c7d394ea80366ce144a51f6a682e1a14f2a3967679844c2bc364f05f7d827aa29bec550b668ad201d872bdc2b13f539c72bf74000b00020100fe0d011a0000010001500020639bcca5cf29f78f4c7d5bb2355a395e85ff119d1e21039818a84e0c0129186100f069092b83fb5c713eddf001142d03734ab9ffc1ceec2f08d598f48219a0677caba6a24c6c67452a6080be7e56c6d315df1b649a95bb06a372ca353321ed62f0553ff1903c479ec8c2ace3680c9329119cd467616008e77028cc5e3972e9d7251d71173aabbd2dec86a3ca74d0ef6cdec6462f38ea8eb9e897e920b2045060da7b7b04301070c1721587f486591ed0b5876aa36199b3f7bd79cd5f489da7f1e6726ea64bf80d96742903803b350ca33d4d5497f7eafd2007fcc82dab3cf73f36471698bf7ff0d2f175c63e28c05f91e20422b0c932a58763e6bea5a82125376d4ea9e2583309059c26a58612829b98ee8900170000000a000c000afafa11ec001d001700180023000044cd00050003026832001b0003020002002b0007062a2a03040303ff010001000000000e000c0000096c6f63616c686f7374000500050100000000ca3400ba00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f002d000201015a5a000100",
         );
-        let ours = chrome_hello("localhost", &entropy(), None);
-        let again = chrome_hello("localhost", &entropy(), Some(&[]));
+        let ours = chrome_hello("localhost", &entropy(), None, None);
+        let again = chrome_hello("localhost", &entropy(), Some(&[]), None);
         assert_eq!(ours[4..71], again[4..71]);
         let (ciphers, order, list) = shapes(&ours);
         assert_eq!((&ciphers, &list), (&shapes(&first).0, &shapes(&first).2));
@@ -1151,10 +1343,10 @@ mod tests {
 
         let mut other = entropy();
         other.grease = [7; 32];
-        let (_, other_order, other_list) = shapes(&chrome_hello("localhost", &other, None));
+        let (_, other_order, other_list) = shapes(&chrome_hello("localhost", &other, None, None));
         assert_ne!(order, other_order);
         assert_eq!(other_list, shapes(&first).2);
-        let with_cookie = chrome_hello("localhost", &entropy(), Some(b"crumbs"));
+        let with_cookie = chrome_hello("localhost", &entropy(), Some(b"crumbs"), None);
         let cookie = [&[0, 44, 0, 8, 0, 6][..], b"crumbs"].concat();
         assert!(with_cookie.windows(cookie.len()).any(|part| part == cookie));
         assert_eq!(with_cookie.len(), again.len() + cookie.len());

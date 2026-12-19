@@ -32,12 +32,12 @@ mod zstd;
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::ToSocketAddrs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use cookies::Jar;
 use http::Response;
-use tls::{Browser, Entropy, Tls};
+use tls::{Browser, Entropy, Ticket, Tls};
 use x509::Trust;
 
 const MAX_HOPS: usize = 20;
@@ -69,18 +69,53 @@ fn main() {
     }
 }
 
+struct Connection {
+    host: String,
+    port: u16,
+    tls: Tls<TcpStream>,
+    socket: TcpStream,
+    exchange: Option<http2::Exchange>,
+}
+
+struct Visit<'a> {
+    trust: &'a Trust,
+    browser: Browser,
+    jar: Jar,
+    open: Option<Connection>,
+    tickets: Vec<(String, u16, Ticket, Instant)>,
+}
+
 fn browse(mut url: String, browser: Browser) -> Result<Response, String> {
     let trust = roots::load()?;
-    let mut jar = Jar::new();
+    let mut visit = Visit {
+        trust: &trust,
+        browser,
+        jar: Jar::new(),
+        open: None,
+        tickets: Vec::new(),
+    };
     for hop in 0..MAX_HOPS {
-        let (timings, response) =
-            fetch(&url, &trust, &mut jar, browser, hop > 0).map_err(|error| {
-                println!("{url},,,,,,,000");
-                format!("{url}: {error}")
-            })?;
+        let (host, port, _) =
+            http::split_url(&url, "https://", 443).ok_or("not a plain https URL")?;
+        let mut is_kept = false;
+        if let Some(open) = &mut visit.open {
+            is_kept = is_alive(open) && open.host == host && open.port == port;
+            keep_tickets(open, &mut visit.tickets);
+        }
+        if !is_kept {
+            visit.open = None;
+        }
+        let mut result = fetch(&url, &mut visit, hop > 0);
+        if result.is_err() && is_kept {
+            result = fetch(&url, &mut visit, hop > 0);
+        }
+        let (timings, response) = result.map_err(|error| {
+            println!("{url},,,,,,,000");
+            format!("{url}: {error}")
+        })?;
         println!("{url},{timings},{}", response.status);
         match &response.location {
-            Some(location) if [301, 302, 303, 307, 308].contains(&response.status) => {
+            Some(location) if http::MOVES.contains(&response.status) => {
                 url = http::follow(&url, location).ok_or("redirect to nowhere")?;
             }
             _ => return Ok(response),
@@ -93,15 +128,7 @@ fn save(path: &str, body: &[u8]) -> std::io::Result<()> {
     File::create(path)?.write_all(body)
 }
 
-fn fetch(
-    url: &str,
-    trust: &Trust,
-    jar: &mut Jar,
-    browser: Browser,
-    is_redirected: bool,
-) -> Result<(String, Response), String> {
-    let (host, port, path) =
-        http::split_url(url, "https://", 443).ok_or("not a plain https URL")?;
+fn connect(host: &str, port: u16, visit: &mut Visit) -> Result<(Connection, [Instant; 4]), String> {
     let entropy = Entropy {
         random: random()?,
         session: random()?,
@@ -112,8 +139,20 @@ fn fetch(
         kem_reject: random()?,
         kem_point: random()?,
     };
+    let mut offer = None;
+    let mut i = visit.tickets.len();
+    while i > 0 && offer.is_none() {
+        i -= 1;
+        if visit.tickets[i].0 == host && visit.tickets[i].1 == port {
+            let (_, _, mut ticket, born) = visit.tickets.remove(i);
+            let age = born.elapsed();
+            if age.as_secs() < ticket.life as u64 {
+                ticket.age = age.as_millis() as u32;
+                offer = Some(ticket);
+            }
+        }
+    }
 
-    let start = Instant::now();
     let mut addresses = Vec::new();
     for address in (host, port)
         .to_socket_addrs()
@@ -123,39 +162,132 @@ fn fetch(
     }
     let resolved = Instant::now();
     let stream = http::dial(&addresses, Duration::from_secs(20))?;
+    let socket = stream.try_clone().map_err(|e| format!("{e}"))?;
     let connected = Instant::now();
-    let (mut tls, identity) =
-        Tls::connect(stream, host, &entropy, trust, browser).map_err(|e| format!("TLS: {e}"))?;
+    let (tls, identity) = Tls::connect(
+        stream,
+        host,
+        &entropy,
+        visit.trust,
+        visit.browser,
+        offer.as_ref(),
+    )
+    .map_err(|e| format!("TLS: {e}"))?;
     let secured = Instant::now();
-    revocation::check(&identity.links, identity.staple.as_deref(), roots::now()?)
-        .map_err(|e| format!("revocation: {e}"))?;
-    let checked = Instant::now();
+    if !identity.is_resumed {
+        revocation::check(&identity.links, identity.staple.as_deref(), roots::now()?)
+            .map_err(|e| format!("revocation: {e}"))?;
+    }
+    let exchange = if identity.speaks_http2 {
+        Some(http2::Exchange::new(visit.browser))
+    } else {
+        None
+    };
+    let connection = Connection {
+        host: String::from(host),
+        port,
+        tls,
+        socket,
+        exchange,
+    };
+    Ok((connection, [resolved, connected, secured, Instant::now()]))
+}
+
+fn has_record(socket: &TcpStream) -> Option<bool> {
+    let mut head = [0u8; 5];
+    match socket.peek(&mut head) {
+        Ok(0) => None,
+        Ok(5) => {
+            let mut record = vec![0u8; 5 + (head[3] as usize) * 256 + head[4] as usize];
+            Some(matches!(socket.peek(&mut record), Ok(count) if count == record.len()))
+        }
+        _ => Some(false),
+    }
+}
+
+fn is_alive(open: &mut Connection) -> bool {
+    let patience = open.socket.read_timeout().ok().flatten();
+    let _ = open.socket.set_read_timeout(Some(Duration::from_millis(2)));
+    let _ = open.socket.peek(&mut [0u8; 1]);
+    if open.socket.set_read_timeout(patience).is_err() {
+        return false;
+    }
+    loop {
+        if open.socket.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let waiting = has_record(&open.socket);
+        if open.socket.set_nonblocking(false).is_err() {
+            return false;
+        }
+        match waiting {
+            None => return false,
+            Some(false) => {
+                let parting = match &mut open.exchange {
+                    Some(exchange) => std::mem::take(&mut exchange.parting),
+                    None => Vec::new(),
+                };
+                return parting.is_empty() || open.tls.write(&[parting]).is_ok();
+            }
+            Some(true) => {}
+        }
+        match (open.tls.read_record(), &mut open.exchange) {
+            (Ok(None), _) => {}
+            (Ok(Some(Some(part))), Some(exchange)) => {
+                let mut reply = Vec::new();
+                if exchange.take(&part, &mut reply).is_err() || exchange.is_closing {
+                    return false;
+                }
+                if !reply.is_empty() && open.tls.write(&[reply]).is_err() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn keep_tickets(open: &mut Connection, tickets: &mut Vec<(String, u16, Ticket, Instant)>) {
+    while !open.tls.tickets.is_empty() {
+        let ticket = open.tls.tickets.remove(0);
+        tickets.push((open.host.clone(), open.port, ticket, Instant::now()));
+    }
+}
+
+fn fetch(url: &str, visit: &mut Visit, is_redirected: bool) -> Result<(String, Response), String> {
+    let (host, port, path) =
+        http::split_url(url, "https://", 443).ok_or("not a plain https URL")?;
+    let start = Instant::now();
+    let (mut open, steps) = match visit.open.take() {
+        Some(open) => (open, [start; 4]),
+        None => connect(host, port, visit)?,
+    };
     let authority = if port == 443 {
         String::from(host)
     } else {
         format!("{host}:{port}")
     };
-    let cookies = jar.header(host, path);
-    let mut exchange = None;
-    let request = if identity.speaks_http2 {
-        exchange = Some(http2::Exchange::new(browser));
-        http2::request(&authority, path, &cookies, browser, is_redirected)?
-    } else {
-        vec![http::request(&authority, path, &cookies, browser, is_redirected).into_bytes()]
+    let cookies = visit.jar.header(host, path);
+    let browser = visit.browser;
+    let request = match &mut open.exchange {
+        Some(exchange) => exchange.request(&authority, path, &cookies, is_redirected)?,
+        None => {
+            vec![http::request(&authority, path, &cookies, browser, is_redirected).into_bytes()]
+        }
     };
-    tls.write(&request).map_err(|e| format!("send: {e}"))?;
+    open.tls.write(&request).map_err(|e| format!("send: {e}"))?;
 
     let mut received = Vec::new();
     let mut first = None;
     loop {
-        let part = tls.read().map_err(|e| format!("receive: {e}"))?;
+        let part = open.tls.read().map_err(|e| format!("receive: {e}"))?;
         let now = Instant::now();
-        let response = match (&mut exchange, &part) {
+        let response = match (&mut open.exchange, &part) {
             (Some(exchange), Some(part)) => {
                 let mut reply = Vec::new();
                 let response = exchange.take(part, &mut reply)?;
-                if response.is_none() && !reply.is_empty() {
-                    tls.write(&[reply]).map_err(|e| format!("send: {e}"))?;
+                if !reply.is_empty() {
+                    open.tls.write(&[reply]).map_err(|e| format!("send: {e}"))?;
                 }
                 if exchange.has_started() && first.is_none() {
                     first = Some(now);
@@ -176,15 +308,23 @@ fn fetch(
             let first = first.unwrap_or(done);
             let timings = format!(
                 "{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                milliseconds(start, resolved),
-                milliseconds(resolved, connected),
-                milliseconds(connected, secured),
-                milliseconds(secured, checked),
-                milliseconds(checked, first),
+                milliseconds(start, steps[0]),
+                milliseconds(steps[0], steps[1]),
+                milliseconds(steps[1], steps[2]),
+                milliseconds(steps[2], steps[3]),
+                milliseconds(steps[3], first),
                 milliseconds(start, done),
             );
             for line in &response.cookies {
-                jar.keep(line, host, path, trust.now);
+                visit.jar.keep(line, host, path, visit.trust.now);
+            }
+            keep_tickets(&mut open, &mut visit.tickets);
+            let stays_open = match &open.exchange {
+                Some(exchange) => !exchange.is_closing,
+                None => response.stays_open,
+            };
+            if stays_open && browser == Browser::Chrome {
+                visit.open = Some(open);
             }
             return Ok((timings, response));
         }
