@@ -1,4 +1,4 @@
-const MAX_TABLE: usize = 4096;
+const MAX_TABLE: usize = 65536;
 const MAX_HEADERS: usize = 1 << 18;
 
 const LENGTHS: [u8; 257] = [
@@ -404,7 +404,7 @@ mod tests {
             "be",
             "ff",
             "ffffffffff0f",
-            "3fe21f",
+            "3fe2ff03",
             "8220",
             "0001",
             "000161",

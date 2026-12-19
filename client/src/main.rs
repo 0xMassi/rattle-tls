@@ -15,6 +15,7 @@ mod hpack;
 mod http;
 mod http2;
 mod inflate;
+mod mlkem;
 mod p256;
 mod poly1305;
 mod revocation;
@@ -22,10 +23,12 @@ mod roots;
 mod rsa;
 mod sha1;
 mod sha256;
+mod sha3;
 mod sha512;
 mod tls;
 mod x25519;
 mod x509;
+mod zstd;
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -34,18 +37,23 @@ use std::time::{Duration, Instant};
 
 use cookies::Jar;
 use http::Response;
-use tls::{Entropy, Tls};
+use tls::{Browser, Entropy, Tls};
 use x509::Trust;
 
 const MAX_HOPS: usize = 20;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let mut browser = Browser::Chrome;
+    if args.peek().map(String::as_str) == Some("--safari") {
+        browser = Browser::Safari;
+        args.next();
+    }
     let Some(url) = args.next() else {
-        eprintln!("usage: client https://host[:port]/path [file for the body]");
+        eprintln!("usage: client [--safari] https://host[:port]/path [file for the body]");
         std::process::exit(2);
     };
-    match browse(url) {
+    match browse(url, browser) {
         Ok(response) => {
             if let Some(path) = args.next() {
                 if let Err(error) = save(&path, &response.body) {
@@ -61,14 +69,15 @@ fn main() {
     }
 }
 
-fn browse(mut url: String) -> Result<Response, String> {
+fn browse(mut url: String, browser: Browser) -> Result<Response, String> {
     let trust = roots::load()?;
     let mut jar = Jar::new();
-    for _ in 0..MAX_HOPS {
-        let (timings, response) = fetch(&url, &trust, &mut jar).map_err(|error| {
-            println!("{url},,,,,,,000");
-            format!("{url}: {error}")
-        })?;
+    for hop in 0..MAX_HOPS {
+        let (timings, response) =
+            fetch(&url, &trust, &mut jar, browser, hop > 0).map_err(|error| {
+                println!("{url},,,,,,,000");
+                format!("{url}: {error}")
+            })?;
         println!("{url},{timings},{}", response.status);
         match &response.location {
             Some(location) if [301, 302, 303, 307, 308].contains(&response.status) => {
@@ -84,7 +93,13 @@ fn save(path: &str, body: &[u8]) -> std::io::Result<()> {
     File::create(path)?.write_all(body)
 }
 
-fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), String> {
+fn fetch(
+    url: &str,
+    trust: &Trust,
+    jar: &mut Jar,
+    browser: Browser,
+    is_redirected: bool,
+) -> Result<(String, Response), String> {
     let (host, port, path) =
         http::split_url(url, "https://", 443).ok_or("not a plain https URL")?;
     let entropy = Entropy {
@@ -93,6 +108,9 @@ fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), 
         secret: random()?,
         p256_secret: random()?,
         grease: random()?,
+        kem: random()?,
+        kem_reject: random()?,
+        kem_point: random()?,
     };
 
     let start = Instant::now();
@@ -107,7 +125,7 @@ fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), 
     let stream = http::dial(&addresses, Duration::from_secs(20))?;
     let connected = Instant::now();
     let (mut tls, identity) =
-        Tls::connect(stream, host, &entropy, trust).map_err(|e| format!("TLS: {e}"))?;
+        Tls::connect(stream, host, &entropy, trust, browser).map_err(|e| format!("TLS: {e}"))?;
     let secured = Instant::now();
     revocation::check(&identity.links, identity.staple.as_deref(), roots::now()?)
         .map_err(|e| format!("revocation: {e}"))?;
@@ -120,10 +138,10 @@ fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), 
     let cookies = jar.header(host, path);
     let mut exchange = None;
     let request = if identity.speaks_http2 {
-        exchange = Some(http2::Exchange::new());
-        http2::request(&authority, path, &cookies)?
+        exchange = Some(http2::Exchange::new(browser));
+        http2::request(&authority, path, &cookies, browser, is_redirected)?
     } else {
-        http::request(&authority, path, &cookies).into_bytes()
+        vec![http::request(&authority, path, &cookies, browser, is_redirected).into_bytes()]
     };
     tls.write(&request).map_err(|e| format!("send: {e}"))?;
 
@@ -137,7 +155,7 @@ fn fetch(url: &str, trust: &Trust, jar: &mut Jar) -> Result<(String, Response), 
                 let mut reply = Vec::new();
                 let response = exchange.take(part, &mut reply)?;
                 if response.is_none() && !reply.is_empty() {
-                    tls.write(&reply).map_err(|e| format!("send: {e}"))?;
+                    tls.write(&[reply]).map_err(|e| format!("send: {e}"))?;
                 }
                 if exchange.has_started() && first.is_none() {
                     first = Some(now);

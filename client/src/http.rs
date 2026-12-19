@@ -3,9 +3,10 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::inflate::unpack;
+use crate::tls::Browser;
 
 pub const MAX_BODY: usize = 1 << 26;
-pub const HEADERS: &[(&str, &str)] = &[
+const SAFARI: &[(&str, &str)] = &[
     ("Sec-Fetch-Dest", "document"),
     (
         "User-Agent",
@@ -21,6 +22,46 @@ pub const HEADERS: &[(&str, &str)] = &[
     ("Priority", "u=0, i"),
     ("Accept-Encoding", "gzip, deflate, br"),
 ];
+
+const CHROME: [(&str, &str); 12] = [
+    (
+        "sec-ch-ua",
+        "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+    ),
+    ("sec-ch-ua-mobile", "?0"),
+    ("sec-ch-ua-platform", "\"macOS\""),
+    ("Upgrade-Insecure-Requests", "1"),
+    (
+        "User-Agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+    ),
+    (
+        "Accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    ),
+    ("Sec-Fetch-Site", "none"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-User", "?1"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Accept-Encoding", "gzip, deflate, br, zstd"),
+    ("Accept-Language", "en-US,en;q=0.9"),
+];
+
+pub fn headers(browser: Browser, is_redirected: bool) -> Vec<(&'static str, &'static str)> {
+    if browser == Browser::Safari {
+        return SAFARI.to_vec();
+    }
+    let order: [usize; 12] = if is_redirected {
+        [3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 10, 11]
+    } else {
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    };
+    let mut out = Vec::new();
+    for i in order {
+        out.push(CHROME[i]);
+    }
+    out
+}
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_DOWNLOAD: u64 = 1 << 24;
@@ -43,17 +84,30 @@ impl Response {
     }
 }
 
-pub fn request(host: &str, path: &str, cookies: &str) -> String {
+pub fn request(
+    host: &str,
+    path: &str,
+    cookies: &str,
+    browser: Browser,
+    is_redirected: bool,
+) -> String {
+    let connection = "Connection: keep-alive\r\n";
     let mut out = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
-    for (name, value) in HEADERS {
-        if *name != "Priority" {
+    if browser == Browser::Chrome {
+        out.push_str(connection);
+    }
+    for (name, value) in headers(browser, is_redirected) {
+        if name != "Priority" {
             out.push_str(&format!("{name}: {value}\r\n"));
         }
     }
     if !cookies.is_empty() {
         out.push_str(&format!("Cookie: {cookies}\r\n"));
     }
-    out.push_str("Connection: keep-alive\r\n\r\n");
+    if browser == Browser::Safari {
+        out.push_str(connection);
+    }
+    out.push_str("\r\n");
     out
 }
 
@@ -290,6 +344,8 @@ fn find(data: &[u8], wanted: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{follow, parse, request, split_url};
+    use crate::testing::hex;
+    use crate::tls::Browser;
 
     #[test]
     fn urls_split() {
@@ -380,9 +436,30 @@ mod tests {
         let response = parse(text, false).unwrap().unwrap();
         assert_eq!(response.location.as_deref(), Some("/x"));
         assert_eq!(response.cookies, ["a=1", "b=2; Path=/"]);
-        let sent = request("a.b", "/", "a=1");
+        let sent = request("a.b", "/", "a=1", Browser::Safari, false);
         assert!(sent.ends_with("\r\nCookie: a=1\r\nConnection: keep-alive\r\n\r\n"));
-        assert!(!request("a.b", "/", "").contains("Cookie"));
+        assert!(!request("a.b", "/", "", Browser::Safari, false).contains("Cookie"));
+    }
+
+    #[test]
+    fn requests_are_chromes() {
+        let first = request("localhost:18450", "/start", "", Browser::Chrome, false);
+        assert_eq!(
+            hex(first.as_bytes()),
+            "474554202f737461727420485454502f312e310d0a486f73743a206c6f63616c686f73743a31383435300d0a436f6e6e656374696f6e3a206b6565702d616c6976650d0a7365632d63682d75613a20224368726f6d69756d223b763d22313538222c20224e6f742e412f4272616e64223b763d223234222c2022476f6f676c65204368726f6d65223b763d22313538220d0a7365632d63682d75612d6d6f62696c653a203f300d0a7365632d63682d75612d706c6174666f726d3a20226d61634f53220d0a557067726164652d496e7365637572652d52657175657374733a20310d0a557365722d4167656e743a204d6f7a696c6c612f352e3020284d6163696e746f73683b20496e74656c204d6163204f5320582031305f31355f3729204170706c655765624b69742f3533372e333620284b48544d4c2c206c696b65204765636b6f29204368726f6d652f3135382e302e302e30205361666172692f3533372e33360d0a4163636570743a20746578742f68746d6c2c6170706c69636174696f6e2f7868746d6c2b786d6c2c6170706c69636174696f6e2f786d6c3b713d302e392c696d6167652f6a786c2c696d6167652f617669662c696d6167652f776562702c696d6167652f61706e672c2a2f2a3b713d302e382c6170706c69636174696f6e2f7369676e65642d65786368616e67653b763d62333b713d302e370d0a5365632d46657463682d536974653a206e6f6e650d0a5365632d46657463682d4d6f64653a206e617669676174650d0a5365632d46657463682d557365723a203f310d0a5365632d46657463682d446573743a20646f63756d656e740d0a4163636570742d456e636f64696e673a20677a69702c206465666c6174652c2062722c207a7374640d0a4163636570742d4c616e67756167653a20656e2d55532c656e3b713d302e390d0a0d0a"
+        );
+        let cookies = "first=1; second=two";
+        let second = request(
+            "localhost:18445",
+            "/next?x=1",
+            cookies,
+            Browser::Chrome,
+            true,
+        );
+        assert_eq!(
+            hex(second.as_bytes()),
+            "474554202f6e6578743f783d3120485454502f312e310d0a486f73743a206c6f63616c686f73743a31383434350d0a436f6e6e656374696f6e3a206b6565702d616c6976650d0a557067726164652d496e7365637572652d52657175657374733a20310d0a557365722d4167656e743a204d6f7a696c6c612f352e3020284d6163696e746f73683b20496e74656c204d6163204f5320582031305f31355f3729204170706c655765624b69742f3533372e333620284b48544d4c2c206c696b65204765636b6f29204368726f6d652f3135382e302e302e30205361666172692f3533372e33360d0a4163636570743a20746578742f68746d6c2c6170706c69636174696f6e2f7868746d6c2b786d6c2c6170706c69636174696f6e2f786d6c3b713d302e392c696d6167652f6a786c2c696d6167652f617669662c696d6167652f776562702c696d6167652f61706e672c2a2f2a3b713d302e382c6170706c69636174696f6e2f7369676e65642d65786368616e67653b763d62333b713d302e370d0a5365632d46657463682d536974653a206e6f6e650d0a5365632d46657463682d4d6f64653a206e617669676174650d0a5365632d46657463682d557365723a203f310d0a5365632d46657463682d446573743a20646f63756d656e740d0a7365632d63682d75613a20224368726f6d69756d223b763d22313538222c20224e6f742e412f4272616e64223b763d223234222c2022476f6f676c65204368726f6d65223b763d22313538220d0a7365632d63682d75612d6d6f62696c653a203f300d0a7365632d63682d75612d706c6174666f726d3a20226d61634f53220d0a4163636570742d456e636f64696e673a20677a69702c206465666c6174652c2062722c207a7374640d0a4163636570742d4c616e67756167653a20656e2d55532c656e3b713d302e390d0a436f6f6b69653a2066697273743d313b207365636f6e643d74776f0d0a0d0a"
+        );
     }
 
     #[test]

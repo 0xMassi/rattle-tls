@@ -2,14 +2,17 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 use crate::aesgcm;
+use crate::brotli::unbrotli;
 use crate::chacha20poly1305;
 use crate::ecdsa::Curve;
 use crate::hash::Hash;
 use crate::hkdf::{expand, extract};
 use crate::hmac::hmac;
 use crate::inflate::zlib;
+use crate::mlkem;
 use crate::p256;
 use crate::poly1305::equal;
+use crate::sha3::Sponge;
 use crate::x509::{Link, PublicKey, Trust, verify_chain};
 use crate::x25519::{public_key, shared_secret};
 
@@ -21,11 +24,34 @@ const MAX_MESSAGE: usize = 1 << 18;
 const CHANGE_CIPHER: [u8; 6] = [20, 3, 3, 0, 1, 1];
 const X25519: usize = 29;
 const P256: usize = 23;
+const HYBRID: usize = 0x11ec;
+const SETTINGS: usize = 0x44cd;
 const PADDED_HELLO: usize = 512;
 const CIPHERS: [u8; 40] = [
     0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2c, 0xc0, 0x2b, 0xcc, 0xa9, 0xc0, 0x30, 0xc0, 0x2f,
     0xcc, 0xa8, 0xc0, 0x0a, 0xc0, 0x09, 0xc0, 0x14, 0xc0, 0x13, 0x00, 0x9d, 0x00, 0x9c, 0x00, 0x35,
     0x00, 0x2f, 0xc0, 0x08, 0xc0, 0x12, 0x00, 0x0a,
+];
+const CHROME_CIPHERS: [u8; 30] = [
+    0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30, 0xcc, 0xa9,
+    0xcc, 0xa8, 0xc0, 0x13, 0xc0, 0x14, 0x00, 0x9c, 0x00, 0x9d, 0x00, 0x2f, 0x00, 0x35,
+];
+const CHROME_SCHEMES: [u8; 22] = [
+    9, 4, 9, 5, 9, 6, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1,
+];
+const ANCHORS: [u8; 186] = [
+    0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x06, 0x05, 0x82,
+    0xdf, 0x13, 0x02, 0x0d, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f,
+    0x05, 0x82, 0xdf, 0x13, 0x02, 0x12, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x13, 0x05, 0x82, 0xdf, 0x13,
+    0x02, 0x14, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07, 0x08, 0x83, 0x9a, 0x64, 0x8c,
+    0x9b, 0x2d, 0x01, 0x08, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09, 0x08, 0x83, 0x9a,
+    0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, 0x08,
+    0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01,
+    0x0d, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b,
+    0x2d, 0x01, 0x13, 0x04, 0xd6, 0x79, 0x09, 0x01, 0x04, 0xd6, 0x79, 0x09, 0x04, 0x04, 0xd6, 0x79,
+    0x09, 0x05, 0x04, 0xd6, 0x79, 0x09, 0x06, 0x04, 0xd6, 0x79, 0x09, 0x07, 0x04, 0xd6, 0x79, 0x09,
+    0x08, 0x04, 0xd6, 0x79, 0x09, 0x0a, 0x04, 0xd6, 0x79, 0x09, 0x0b, 0x04, 0xd6, 0x79, 0x09, 0x0c,
+    0x04, 0xd6, 0x79, 0x09, 0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0f,
 ];
 const SCHEMES: [u8; 20] = [4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1];
 
@@ -33,6 +59,12 @@ const RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Browser {
+    Chrome,
+    Safari,
+}
 
 #[derive(Debug)]
 pub enum TlsError {
@@ -63,6 +95,9 @@ pub struct Entropy {
     pub secret: [u8; 32],
     pub p256_secret: [u8; 32],
     pub grease: [u8; 32],
+    pub kem: [u8; 32],
+    pub kem_reject: [u8; 32],
+    pub kem_point: [u8; 32],
 }
 
 pub struct Identity {
@@ -84,6 +119,7 @@ impl<S: Read + Write> Tls<S> {
         host: &str,
         entropy: &Entropy,
         trust: &Trust,
+        browser: Browser,
     ) -> Result<(Tls<S>, Identity), TlsError> {
         let mut tls = Tls {
             stream,
@@ -91,7 +127,7 @@ impl<S: Read + Write> Tls<S> {
             writing: None,
             pending: Vec::new(),
         };
-        let mut transcript = client_hello(host, entropy, None);
+        let mut transcript = client_hello(browser, host, entropy, None);
         tls.send_hello(1, &transcript)?;
         let mut answer = tls.message(&[2])?;
         let mut hello = server_hello(&answer, entropy)?;
@@ -108,7 +144,7 @@ impl<S: Read + Write> Tls<S> {
             transcript = vec![254];
             transcript.extend_from_slice(&prefixed(3, &first));
             transcript.extend_from_slice(&answer);
-            let second = client_hello(host, entropy, Some(&hello.cookie));
+            let second = client_hello(browser, host, entropy, Some(&hello.cookie));
             tls.stream.write_all(&CHANGE_CIPHER)?;
             tls.send_hello(3, &second)?;
             transcript.extend_from_slice(&second);
@@ -118,7 +154,7 @@ impl<S: Read + Write> Tls<S> {
             if hello.is_retry || hello.suite != suite || hello.group != group {
                 return Err(TlsError::Protocol("server changed its mind"));
             }
-        } else if hello.group != X25519 {
+        } else if hello.group != X25519 && (hello.group != HYBRID || browser != Browser::Chrome) {
             return Err(TlsError::Protocol("server took a key we did not send"));
         }
         transcript.extend_from_slice(&answer);
@@ -131,12 +167,15 @@ impl<S: Read + Write> Tls<S> {
         tls.reading = Some(Keys::new(suite, &server_secret));
 
         let extensions = tls.message(&[8])?;
-        let speaks_http2 = read_protocol(&extensions)?;
+        let (speaks_http2, has_settings) = read_protocol(&extensions)?;
+        if has_settings && browser != Browser::Chrome {
+            return Err(TlsError::Protocol("server answered what we did not ask"));
+        }
         transcript.extend_from_slice(&extensions);
         let mut certificates = tls.message(&[11, 25])?;
         transcript.extend_from_slice(&certificates);
         if certificates[0] == 25 {
-            certificates = unpack_certificates(&certificates)?;
+            certificates = unpack_certificates(&certificates, browser)?;
         }
         let proof = tls.message(&[15])?;
         let seen = hash.digest(&transcript);
@@ -155,12 +194,21 @@ impl<S: Read + Write> Tls<S> {
         let server_secret = derive(hash, &master, b"s ap traffic", &seen);
         tls.reading = Some(Keys::new(suite, &server_secret));
         tls.writing = Some(Keys::new(suite, &client_secret));
-        if !is_retry {
-            tls.stream.write_all(&CHANGE_CIPHER)?;
+        let mut reply = Vec::new();
+        if has_settings {
+            reply.extend_from_slice(&[8, 0, 0, 6, 0, 4, 0x44, 0xcd, 0, 0]);
+            transcript.extend_from_slice(&reply);
         }
-        let mut reply = vec![20];
-        reply.extend_from_slice(&prefixed(3, &finished(hash, &client_secret, &seen)));
-        tls.send(HANDSHAKE, &reply)?;
+        let proof = finished(hash, &client_secret, &hash.digest(&transcript));
+        reply.push(20);
+        reply.extend_from_slice(&prefixed(3, &proof));
+        let mut flight = if is_retry {
+            Vec::new()
+        } else {
+            CHANGE_CIPHER.to_vec()
+        };
+        flight.extend_from_slice(&tls.seal(HANDSHAKE, &reply)?);
+        tls.stream.write_all(&flight)?;
         let client_secret = derive(hash, &master, b"c ap traffic", &seen);
         tls.writing = Some(Keys::new(suite, &client_secret));
         identity.speaks_http2 = speaks_http2;
@@ -174,10 +222,14 @@ impl<S: Read + Write> Tls<S> {
         Ok(())
     }
 
-    pub fn write(&mut self, data: &[u8]) -> Result<(), TlsError> {
-        for part in data.chunks(MAX_PLAIN) {
-            self.send(DATA, part)?;
+    pub fn write(&mut self, parts: &[Vec<u8>]) -> Result<(), TlsError> {
+        let mut out = Vec::new();
+        for part in parts {
+            for piece in part.chunks(MAX_PLAIN) {
+                out.extend_from_slice(&self.seal(DATA, piece)?);
+            }
         }
+        self.stream.write_all(&out)?;
         Ok(())
     }
 
@@ -281,7 +333,7 @@ impl<S: Read + Write> Tls<S> {
         }
     }
 
-    fn send(&mut self, kind: u8, content: &[u8]) -> Result<(), TlsError> {
+    fn seal(&mut self, kind: u8, content: &[u8]) -> Result<Vec<u8>, TlsError> {
         let Some(keys) = &mut self.writing else {
             return Err(TlsError::Protocol("no keys to write with"));
         };
@@ -293,8 +345,7 @@ impl<S: Read + Write> Tls<S> {
         let tag = keys.seal(&nonce, &record, &mut body);
         record.extend_from_slice(&body);
         record.extend_from_slice(&tag);
-        self.stream.write_all(&record)?;
-        Ok(())
+        Ok(record)
     }
 }
 
@@ -421,7 +472,109 @@ fn prefixed(width: usize, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn client_hello(host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> {
+fn client_hello(browser: Browser, host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> {
+    match browser {
+        Browser::Chrome => chrome_hello(host, entropy, retry),
+        Browser::Safari => safari_hello(host, entropy, retry),
+    }
+}
+
+fn chrome_hello(host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> {
+    let mut dice = Sponge::shake256(&entropy.grease);
+    let mut rolls = [0u8; 6];
+    dice.squeeze(&mut rolls);
+    let grease = |i: usize| [rolls[i] & 0xf0 | 0x0a; 2];
+    let mut last = grease(2);
+    if last == grease(1) {
+        last = [last[0] ^ 0x10; 2];
+    }
+
+    let mut name = vec![0];
+    name.extend_from_slice(&prefixed(2, host.as_bytes()));
+    let mut groups = grease(4).to_vec();
+    groups.extend_from_slice(&[0x11, 0xec, 0, 29, 0, 23, 0, 24]);
+    let mut schemes = grease(3).to_vec();
+    schemes.extend_from_slice(&CHROME_SCHEMES);
+    let mut versions = grease(5).to_vec();
+    versions.extend_from_slice(&[3, 4, 3, 3]);
+    let mut share = Vec::new();
+    let mut cookie = &[][..];
+    if let Some(wanted) = retry {
+        cookie = wanted;
+        share.extend_from_slice(&[0, 23]);
+        share.extend_from_slice(&prefixed(2, &p256::public_key(&entropy.p256_secret)));
+    } else {
+        let mut hybrid = mlkem::Secret::new(&entropy.kem, &entropy.kem_reject)
+            .public()
+            .to_vec();
+        hybrid.extend_from_slice(&public_key(&entropy.kem_point));
+        share.extend_from_slice(&grease(4));
+        share.extend_from_slice(&[0, 1, 0, 0x11, 0xec]);
+        share.extend_from_slice(&prefixed(2, &hybrid));
+        share.extend_from_slice(&[0, 29]);
+        share.extend_from_slice(&prefixed(2, &public_key(&entropy.secret)));
+    }
+    let mut hidden = vec![0, 0, 1, 0, 1, 0];
+    dice.squeeze(&mut hidden[5..]);
+    let mut point = [0u8; 33];
+    dice.squeeze(&mut point);
+    hidden.extend_from_slice(&prefixed(2, &point[1..]));
+    let mut filler = vec![0u8; 144 + 32 * (point[0] as usize % 4)];
+    dice.squeeze(&mut filler);
+    hidden.extend_from_slice(&prefixed(2, &filler));
+
+    let mut list = vec![
+        ([0, 0], prefixed(2, &name)),
+        ([0, 5], vec![1, 0, 0, 0, 0]),
+        ([0, 10], prefixed(2, &groups)),
+        ([0, 11], vec![1, 0]),
+        ([0, 13], prefixed(2, &schemes)),
+        ([0, 16], prefixed(2, b"\x02h2\x08http/1.1")),
+        ([0, 18], vec![]),
+        ([0, 23], vec![]),
+        ([0, 27], vec![2, 0, 2]),
+        ([0, 35], vec![]),
+        ([0, 43], prefixed(1, &versions)),
+        ([0, 44], prefixed(2, cookie)),
+        ([0, 45], vec![1, 1]),
+        ([0, 51], prefixed(2, &share)),
+        ([0x44, 0xcd], prefixed(2, b"\x02h2")),
+        ([0xca, 0x34], ANCHORS.to_vec()),
+        ([0xfe, 0x0d], hidden),
+        ([0xff, 1], vec![0]),
+    ];
+    let mut i = list.len() - 1;
+    while i > 0 {
+        let mut roll = [0u8; 2];
+        dice.squeeze(&mut roll);
+        list.swap(i, (roll[0] as usize * 256 + roll[1] as usize) % (i + 1));
+        i -= 1;
+    }
+    let mut extensions = grease(1).to_vec();
+    extensions.extend_from_slice(&[0, 0]);
+    for (kind, body) in &list {
+        if *kind != [0, 44] || !cookie.is_empty() {
+            extensions.extend_from_slice(kind);
+            extensions.extend_from_slice(&prefixed(2, body));
+        }
+    }
+    extensions.extend_from_slice(&last);
+    extensions.extend_from_slice(&[0, 1, 0]);
+
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&entropy.random);
+    body.extend_from_slice(&prefixed(1, &entropy.session));
+    let mut ciphers = grease(0).to_vec();
+    ciphers.extend_from_slice(&CHROME_CIPHERS);
+    body.extend_from_slice(&prefixed(2, &ciphers));
+    body.extend_from_slice(&prefixed(1, &[0]));
+    body.extend_from_slice(&prefixed(2, &extensions));
+    let mut hello = vec![1];
+    hello.extend_from_slice(&prefixed(3, &body));
+    hello
+}
+
+fn safari_hello(host: &str, entropy: &Entropy, retry: Option<&[u8]>) -> Vec<u8> {
     let grease = |i: usize| [entropy.grease[i] & 0xf0 | 0x0a; 2];
     let mut last = grease(3);
     if last == grease(2) {
@@ -504,17 +657,25 @@ struct ServerHello {
 }
 
 impl ServerHello {
-    fn agree(&self, entropy: &Entropy) -> Result<[u8; 32], TlsError> {
+    fn agree(&self, entropy: &Entropy) -> Result<Vec<u8>, TlsError> {
+        let mut out = Vec::new();
+        let mut key = [0u8; 32];
         let shared = if self.group == P256 {
             p256::shared_secret(&entropy.p256_secret, &self.share)
         } else if self.group == X25519 && self.share.len() == 32 {
-            let mut key = [0u8; 32];
             key.copy_from_slice(&self.share);
             shared_secret(&entropy.secret, &key)
+        } else if self.group == HYBRID && self.share.len() == mlkem::CIPHERTEXT + 32 {
+            let (sealed, point) = self.share.split_at(mlkem::CIPHERTEXT);
+            let secret = mlkem::Secret::new(&entropy.kem, &entropy.kem_reject);
+            out.extend_from_slice(&secret.open(sealed).unwrap_or([0; 32]));
+            key.copy_from_slice(point);
+            shared_secret(&entropy.kem_point, &key)
         } else {
             None
         };
-        shared.ok_or(TlsError::Protocol("wrong key share"))
+        out.extend_from_slice(&shared.ok_or(TlsError::Protocol("wrong key share"))?);
+        Ok(out)
     }
 }
 
@@ -589,11 +750,15 @@ fn server_hello(message: &[u8], entropy: &Entropy) -> Result<ServerHello, TlsErr
     })
 }
 
-fn unpack_certificates(message: &[u8]) -> Result<Vec<u8>, TlsError> {
+fn unpack_certificates(message: &[u8], browser: Browser) -> Result<Vec<u8>, TlsError> {
     let mut reader = Reader {
         rest: &message[4..],
     };
-    if reader.number(2)? != 1 {
+    let unpack = match browser {
+        Browser::Chrome => unbrotli,
+        Browser::Safari => zlib,
+    };
+    if reader.number(2)? != 1 + (browser == Browser::Chrome) as usize {
         return Err(TlsError::Protocol("wrong certificate compression"));
     }
     let length = reader.number(3)?;
@@ -601,7 +766,7 @@ fn unpack_certificates(message: &[u8]) -> Result<Vec<u8>, TlsError> {
     if length > MAX_MESSAGE || packed != reader.rest.len() {
         return Err(TlsError::Protocol("wrong certificate length"));
     }
-    let body = zlib(reader.rest, length).map_err(TlsError::Protocol)?;
+    let body = unpack(reader.rest, length).map_err(TlsError::Protocol)?;
     if body.len() != length {
         return Err(TlsError::Protocol("wrong certificate length"));
     }
@@ -673,26 +838,30 @@ fn authenticate(
     }
 }
 
-fn read_protocol(message: &[u8]) -> Result<bool, TlsError> {
+fn read_protocol(message: &[u8]) -> Result<(bool, bool), TlsError> {
     let mut reader = Reader {
         rest: &message[4..],
     };
     if reader.number(2)? != reader.rest.len() {
         return Err(TlsError::Protocol("wrong extensions length"));
     }
+    let mut speaks_http2 = false;
+    let mut has_settings = false;
     while !reader.rest.is_empty() {
         let kind = reader.number(2)?;
         let length = reader.number(2)?;
         let body = reader.take(length)?;
         if kind == 16 {
-            return match body {
-                b"\x00\x03\x02h2" => Ok(true),
-                b"\x00\x09\x08http/1.1" => Ok(false),
-                _ => Err(TlsError::Protocol("server chose an unknown protocol")),
+            speaks_http2 = match body {
+                b"\x00\x03\x02h2" => true,
+                b"\x00\x09\x08http/1.1" => false,
+                _ => return Err(TlsError::Protocol("server chose an unknown protocol")),
             };
+        } else if kind == SETTINGS {
+            has_settings = true;
         }
     }
-    Ok(false)
+    Ok((speaks_http2, has_settings))
 }
 
 fn read_staple(extensions: &[u8]) -> Result<Option<Vec<u8>>, TlsError> {
@@ -726,7 +895,7 @@ fn derive(hash: Hash, secret: &[u8], label: &[u8], context: &[u8]) -> Vec<u8> {
     out
 }
 
-fn handshake_secret(hash: Hash, shared: &[u8; 32]) -> Vec<u8> {
+fn handshake_secret(hash: Hash, shared: &[u8]) -> Vec<u8> {
     let early = extract(hash, &[], &vec![0; hash.size()]);
     let salt = derive(hash, &early, b"derived", &hash.digest(&[]));
     extract(hash, &salt, shared)
@@ -744,7 +913,8 @@ fn finished(hash: Hash, secret: &[u8], seen: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{bytes, hex, unhex};
+    use crate::mlkem::tests::{SEALED, SHARED};
+    use crate::testing::{bytes, counting, hex, unhex};
 
     struct Scripted {
         input: Vec<u8>,
@@ -776,6 +946,9 @@ mod tests {
             session: [2; 32],
             secret: [3; 32],
             p256_secret: [6; 32],
+            kem: counting(1, 32).try_into().unwrap(),
+            kem_reject: counting(101, 32).try_into().unwrap(),
+            kem_point: [5; 32],
             grease: [
                 0x9a, 0x8a, 0xda, 0x1a, 0x9a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -787,12 +960,12 @@ mod tests {
         hello_with(0x03, 29, &public_key(&[4; 32]))
     }
 
-    fn hello_with(suite: u8, group: u8, share: &[u8]) -> Vec<u8> {
+    fn hello_with(suite: u8, group: usize, share: &[u8]) -> Vec<u8> {
         let mut body = vec![3, 3];
         body.extend_from_slice(&[9; 32]);
         body.extend_from_slice(&prefixed(1, &[2; 32]));
         body.extend_from_slice(&[0x13, suite, 0]);
-        let mut entry = vec![0, group];
+        let mut entry = vec![(group >> 8) as u8, group as u8];
         entry.extend_from_slice(&prefixed(2, share));
         let mut extensions = vec![0, 43, 0, 2, 3, 4, 0, 51];
         extensions.extend_from_slice(&prefixed(2, &entry));
@@ -807,7 +980,8 @@ mod tests {
             roots: Vec::new(),
             now: 0,
         };
-        let (tls, _) = Tls::connect(Scripted { input, at: 0 }, "example.com", &entropy(), &trust)?;
+        let stream = Scripted { input, at: 0 };
+        let (tls, _) = Tls::connect(stream, "example.com", &entropy(), &trust, Browser::Safari)?;
         Ok(tls)
     }
 
@@ -846,10 +1020,20 @@ mod tests {
     #[test]
     fn protocol_is_one_we_offered() {
         let read = |list: &[u8]| read_protocol(&[&[8, 0, 0, 0], list].concat()).ok();
-        assert_eq!(read(b"\0\0"), Some(false));
-        assert_eq!(read(b"\0\x09\0\x10\0\x05\0\x03\x02h2"), Some(true));
-        assert_eq!(read(b"\0\x0d\0\0\0\0\0\x10\0\x05\0\x03\x02h2"), Some(true));
-        assert_eq!(read(b"\0\x0f\0\x10\0\x0b\0\x09\x08http/1.1"), Some(false));
+        assert_eq!(read(b"\0\0"), Some((false, false)));
+        assert_eq!(read(b"\0\x09\0\x10\0\x05\0\x03\x02h2"), Some((true, false)));
+        assert_eq!(
+            read(b"\0\x0d\0\0\0\0\0\x10\0\x05\0\x03\x02h2"),
+            Some((true, false))
+        );
+        assert_eq!(
+            read(b"\0\x0f\0\x10\0\x0b\0\x09\x08http/1.1"),
+            Some((false, false))
+        );
+        assert_eq!(
+            read(b"\0\x0e\x44\xcd\0\x01\0\0\x10\0\x05\0\x03\x02h2"),
+            Some((true, true))
+        );
         for bad in [
             &b""[..],
             b"\0\x01",
@@ -882,7 +1066,7 @@ mod tests {
         let at = recorded.len() - 201 - 5 - 7 - 15 - 6 - 32;
         recorded[at..at + 32].copy_from_slice(&public_key(&entropy.secret));
         assert_eq!(
-            hex(&client_hello("example.com", &entropy, None)),
+            hex(&safari_hello("example.com", &entropy, None)),
             hex(&recorded)
         );
 
@@ -895,9 +1079,85 @@ mod tests {
         let at = recorded.len() - 5 - 7 - 15 - 6 - 65;
         recorded[at..at + 65].copy_from_slice(&p256::public_key(&entropy.p256_secret));
         assert_eq!(
-            hex(&client_hello("example.com", &entropy, Some(&[]))),
+            hex(&safari_hello("example.com", &entropy, Some(&[]))),
             hex(&recorded)
         );
+    }
+
+    fn shapes(hello: &[u8]) -> (Vec<u8>, Vec<usize>, Vec<(usize, Vec<u8>)>) {
+        let mut reader = Reader {
+            rest: &hello[4 + 2 + 32 + 33..],
+        };
+        let length = reader.number(2).unwrap();
+        let ciphers = reader.take(length).unwrap()[2..].to_vec();
+        assert_eq!(reader.take(2).unwrap(), [1, 0]);
+        assert_eq!(reader.number(2).unwrap(), reader.rest.len());
+        let mut order = Vec::new();
+        let mut list = Vec::new();
+        while !reader.rest.is_empty() {
+            let kind = reader.number(2).unwrap();
+            let length = reader.number(2).unwrap();
+            let body = reader.take(length).unwrap();
+            let is_grease = |kind: usize| kind & 0x0f0f == 0x0a0a && kind >> 8 == kind & 0xff;
+            let shape = match kind {
+                10 | 13 => [&body[..2], &body[4..]].concat(),
+                43 => [&body[..1], &body[3..]].concat(),
+                51 => {
+                    let mut shares = Reader { rest: &body[2..] };
+                    let mut shape = Vec::new();
+                    while !shares.rest.is_empty() {
+                        let group = shares.number(2).unwrap();
+                        let length = shares.number(2).unwrap();
+                        shares.take(length).unwrap();
+                        let group = if is_grease(group) { 0 } else { group };
+                        shape.extend_from_slice(&[group, length]);
+                    }
+                    format!("{shape:?}").into_bytes()
+                }
+                0xfe0d => {
+                    let filler = body.len() - 42;
+                    assert_eq!(body[6..8], [0, 32]);
+                    assert_eq!(body[40..42], [(filler >> 8) as u8, filler as u8]);
+                    assert!([144, 176, 208, 240].contains(&filler), "{filler}");
+                    body[..5].to_vec()
+                }
+                _ => body.to_vec(),
+            };
+            order.push(kind);
+            list.push((if is_grease(kind) { 0x0a0a } else { kind }, shape));
+        }
+        assert!(list[0] == (0x0a0a, vec![]) && list[list.len() - 1] == (0x0a0a, vec![0]));
+        assert_ne!(order[0], order[order.len() - 1]);
+        list.sort();
+        (ciphers, order, list)
+    }
+
+    #[test]
+    fn chrome_hello_is_the_browsers() {
+        let first = unhex(
+            "010007d403035bffe4b8018294834314cebaf3fd87c4d88256a93d6f96450b81501271cd73fc20f82fa378625f6aed1dac5dec40323f11220fcc6a5d1096f401f2185968f1254100209a9a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f00350100076b4a4a00000010000e000c02683208687474702f312e3100120000000d001a0018aaaa09040905090604030804040105030805050108060601003304ef04edfafa00010011ec04c0fc2cb507a6bb091043e4e103f0028a770b7e702b1b2f79a1d6c68ecc8cbcfc9a749c09ace8551f645092fc513d3d140e65b54e9816a94bec07303a93ba62a5f36bb76499630713715c824ef8a8a39d685f10029282eb3cc9d783e13a52e9e6c9a9f006d6814e5d5201de95852d5757476099791a5bc2464de8f114196633fd78351d479ba6245cb2b8872c938867350daaca4a441ca8c68bcbe018b982e6406401c7599c2bf0614ae57b4dd6b614a70a6ae8bc54548577aa8a0a79d249b529a88f4ba655895374f8c641fc533de9cfcd853c7497694d538f0e8cb4e0c8b4a812196d78b498a3b9d487050e295d7d6cc89aea708da6705f118300056cc8b9b4af108dad375d01b48d7bd17a156538a9b9b0160298deca261d6671fa667503e8c004c9be8aa27dae52a03d1b6df2529fc725976df3314108b6ac33901f900743168644d8ba075557e3d98aeac8c4583c7a443179a044b319e960d7587889885f902b1495e6217f2441f321a3a3a7a645534afe654bbf48a410058d73d54484f9975cd83f6cd01f1a02cc47a566c817900bc86df7024d6225c48d3630ea045078e1a204f23807031785048f5aaa6922d531579899fe899689fca223b1122e2cc11edb9834d242dab83b5be22d40c6043a3794beb56023b5c52fd74f1c1720e8d998f97b3e4bd1bc3b806eb2025c008600d57317623cbdc4ec2fc638393a83837fd21d4453b5ac0a89f7d8738e95104e380948f2c4c17c93d130bbf2c151f9030fec492c4074942c2ab271b462d4e3cff2565b19fb84c881a988b6068e7c93851a91a5a813f7f44d0545ab13d35096a8a4db2c104a290ad921257b5231e5985d8db8b7d5311286d98669a41aafc4a9252a77e18913df4180416956aca7680495898eb32a13a4c7ffd01e3739623c94850b30784c3783ec0bb74d12c4bfd12d6e2b577aa4705a0167bf795703cb41408b67fcf23b895cbbc3143a465297bf4203c8b08929b3851563709fb9b8e23316d1c008d5900e2e6574c6d98a74d708db30b4f8f44bb14463e32c232b5bc47fe543932207666193bd573126f0980b0a8d5ecac478a9811872043bc9af3cd0c0f7a37a08b60b38e92729797f75a6733a1077ae10cc661584d10bb4def6c65f310349214b4df2bd6620294c91a3b6e57820f86360871e31053783fa48f567082dfa095f7615d6c538e4c35165b3ac8f35706984236ab668746a1646515790570b32f12a579cad7af5cd56c23e88fc37dba14b19d66e238b3743c00bfbea67909856ec95150b8442f96bc6d8c25215a0732f0183bb2b04fd818a26957d26c089959b2291aa5993e14bb92a9640769eba687296257457795a307c3164c07613d33744a02838a4a6cdf76aa3548b7b59b1f2ec2e159115a9105c001614006a2770b42e95d6697b38674f48b4c59511c74290be34cf8be7b5bab32dc2120c257a6604ec06ef688dfd69c60b9c70d43c3426faa5620cac80b17bde795261ea42f9835f47b73734959c06d24f4c66012e3372e90a579575530d4b9945f32ba9c483901c836cb68ffe506f762b97e553724bb29eb82aa3fb2cbdf7c50ba80b757194a6f4e67190f193dfd95f1821412c1b637d946a5220cd93b3473df1d0377f79ebfcb6f3569fa5782b4540435fc27c630e04527b047c4cc1e2c57f9161f77379771df95b3a80ac2106e0b32547f3272f69b0d0d2282838001d002001c5b50b4d6f7a16e76553ec9ab924b15aee13fd58e00f5700e4dca7395f1e01000b00020100fe0d011a0000010001500020639bcca5cf29f78f4c7d5bb2355a395e85ff119d1e21039818a84e0c0129186100f069092b83fb5c713eddf001142d03734ab9ffc1ceec2f08d598f48219a0677caba6a24c6c67452a6080be7e56c6d315df1b649a95bb06a372ca353321ed62f0553ff1903c479ec8c2ace3680c9329119cd467616008e77028cc5e3972e9d7251d71173aabbd2dec86a3ca74d0ef6cdec6462f38ea8eb9e897e920b2045060da7b7b04301070c1721587f486591ed0b5876aa36199b3f7bd79cd5f489da7f1e6726ea64bf80d96742903803b350ca33d4d5497f7eafd2007fcc82dab3cf73f36471698bf7ff0d2f175c63e28c05f91e20422b0c932a58763e6bea5a82125376d4ea9e2583309059c26a58612829b98ee8900170000000a000c000afafa11ec001d001700180023000044cd00050003026832001b0003020002002b0007062a2a03040303ff010001000000000e000c0000096c6f63616c686f7374000500050100000000ca3400ba00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f002d000201015a5a000100",
+        );
+        let second = unhex(
+            "0100032c03035bffe4b8018294834314cebaf3fd87c4d88256a93d6f96450b81501271cd73fc20f82fa378625f6aed1dac5dec40323f11220fcc6a5d1096f401f2185968f1254100209a9a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f0035010002c34a4a00000010000e000c02683208687474702f312e3100120000000d001a0018aaaa090409050906040308040401050308050501080606010033004700450017004104deda273e5e00f6566f1bf199c9c7d394ea80366ce144a51f6a682e1a14f2a3967679844c2bc364f05f7d827aa29bec550b668ad201d872bdc2b13f539c72bf74000b00020100fe0d011a0000010001500020639bcca5cf29f78f4c7d5bb2355a395e85ff119d1e21039818a84e0c0129186100f069092b83fb5c713eddf001142d03734ab9ffc1ceec2f08d598f48219a0677caba6a24c6c67452a6080be7e56c6d315df1b649a95bb06a372ca353321ed62f0553ff1903c479ec8c2ace3680c9329119cd467616008e77028cc5e3972e9d7251d71173aabbd2dec86a3ca74d0ef6cdec6462f38ea8eb9e897e920b2045060da7b7b04301070c1721587f486591ed0b5876aa36199b3f7bd79cd5f489da7f1e6726ea64bf80d96742903803b350ca33d4d5497f7eafd2007fcc82dab3cf73f36471698bf7ff0d2f175c63e28c05f91e20422b0c932a58763e6bea5a82125376d4ea9e2583309059c26a58612829b98ee8900170000000a000c000afafa11ec001d001700180023000044cd00050003026832001b0003020002002b0007062a2a03040303ff010001000000000e000c0000096c6f63616c686f7374000500050100000000ca3400ba00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f002d000201015a5a000100",
+        );
+        let ours = chrome_hello("localhost", &entropy(), None);
+        let again = chrome_hello("localhost", &entropy(), Some(&[]));
+        assert_eq!(ours[4..71], again[4..71]);
+        let (ciphers, order, list) = shapes(&ours);
+        assert_eq!((&ciphers, &list), (&shapes(&first).0, &shapes(&first).2));
+        let (ciphers, same_order, list) = shapes(&again);
+        assert_eq!((&ciphers, &list), (&shapes(&second).0, &shapes(&second).2));
+        assert_eq!(order, same_order);
+
+        let mut other = entropy();
+        other.grease = [7; 32];
+        let (_, other_order, other_list) = shapes(&chrome_hello("localhost", &other, None));
+        assert_ne!(order, other_order);
+        assert_eq!(other_list, shapes(&first).2);
+        let with_cookie = chrome_hello("localhost", &entropy(), Some(b"crumbs"));
+        let cookie = [&[0, 44, 0, 8, 0, 6][..], b"crumbs"].concat();
+        assert!(with_cookie.windows(cookie.len()).any(|part| part == cookie));
+        assert_eq!(with_cookie.len(), again.len() + cookie.len());
     }
 
     #[test]
@@ -911,11 +1171,11 @@ mod tests {
             (212, 512),
             (213, 513),
         ] {
-            let hello = client_hello(&"a".repeat(length), &entropy, None);
+            let hello = safari_hello(&"a".repeat(length), &entropy, None);
             assert_eq!(hello.len(), expected, "{length}");
         }
         entropy.grease = [0x55; 32];
-        let hello = client_hello("a", &entropy, Some(b"crumbs"));
+        let hello = safari_hello("a", &entropy, Some(b"crumbs"));
         assert!(hello.ends_with(&[0x4a, 0x4a, 0, 1, 0]));
         let cookie = [&[0, 44, 0, 8, 0, 6][..], b"crumbs", &[0, 27]].concat();
         assert!(hello.windows(cookie.len()).any(|part| part == cookie));
@@ -929,13 +1189,25 @@ mod tests {
         };
         let good = chacha_hello();
         let shared = shared_secret(&[4; 32], &public_key(&[3; 32])).unwrap();
-        assert_eq!(agree(&good), Some((Suite::ChaCha20Poly1305, shared)));
+        assert_eq!(
+            agree(&good),
+            Some((Suite::ChaCha20Poly1305, shared.to_vec()))
+        );
+        let mut share = unhex(SEALED);
+        share.extend_from_slice(&public_key(&[4; 32]));
+        let mut both = unhex(SHARED);
+        both.extend_from_slice(&shared_secret(&[5; 32], &public_key(&[4; 32])).unwrap());
+        assert_eq!(
+            agree(&hello_with(0x01, HYBRID, &share)),
+            Some((Suite::Aes128Gcm, both))
+        );
+        assert_eq!(agree(&hello_with(0x01, HYBRID, &share[1..])), None);
         let theirs = p256::public_key(&[7; 32]);
         let shared = p256::shared_secret(&[6; 32], &theirs).unwrap();
         for (suite, expected) in [(0x01, Suite::Aes128Gcm), (0x02, Suite::Aes256Gcm)] {
             assert_eq!(
                 agree(&hello_with(suite, 23, &theirs)),
-                Some((expected, shared))
+                Some((expected, shared.to_vec()))
             );
         }
         for (suite, group, share) in [
@@ -1020,7 +1292,7 @@ mod tests {
         let packed = |kind: u8, length: u8, data: &[u8]| {
             let mut message = vec![25, 0, 0, 0, 0, kind, 0, 0, length];
             message.extend_from_slice(&prefixed(3, data));
-            unpack_certificates(&message).ok()
+            unpack_certificates(&message, Browser::Safari).ok()
         };
         let data = unhex("789c4b4e2d2ac94ccb4c4e2c4905001b2c0484");
         assert_eq!(
@@ -1034,7 +1306,16 @@ mod tests {
         let mut longer = vec![25, 0, 0, 0, 0, 1, 0, 0, 11];
         longer.extend_from_slice(&prefixed(3, &data));
         longer.push(0);
-        assert!(unpack_certificates(&longer).is_err());
+        assert!(unpack_certificates(&longer, Browser::Safari).is_err());
+        let mut message = vec![25, 0, 0, 0, 0, 2, 0, 0, 11];
+        message.extend_from_slice(&prefixed(3, &unhex("1f0a00f825000298702501")));
+        assert_eq!(
+            unpack_certificates(&message, Browser::Chrome).ok(),
+            Some(b"\x0b\0\0\x0bcertificate".to_vec())
+        );
+        assert!(unpack_certificates(&message, Browser::Safari).is_err());
+        message[5] = 1;
+        assert!(unpack_certificates(&message, Browser::Chrome).is_err());
     }
 
     #[test]

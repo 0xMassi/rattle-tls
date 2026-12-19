@@ -1,6 +1,7 @@
 use crate::hpack::{Decoder, encode};
-use crate::http::{HEADERS, MAX_BODY, Response};
+use crate::http::{MAX_BODY, Response, headers};
 use crate::inflate::unpack;
+use crate::tls::Browser;
 
 const DATA: u8 = 0;
 const HEADERS_FRAME: u8 = 1;
@@ -20,38 +21,74 @@ const PRIORITY: u8 = 32;
 
 const MAX_FRAME: usize = 1 << 14;
 const MAX_BLOCK: usize = 1 << 18;
-const STREAM_WINDOW: u32 = 1 << 21;
-const WINDOW_GROWTH: u32 = 10_420_225;
+const START_WINDOW: u32 = 65535;
 
-pub fn request(host: &str, path: &str, cookies: &str) -> Result<Vec<u8>, &'static str> {
-    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    let mut settings = vec![0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 4];
-    settings.extend_from_slice(&STREAM_WINDOW.to_be_bytes());
-    settings.extend_from_slice(&[0, 9, 0, 0, 0, 1]);
-    write_frame(SETTINGS, 0, 0, &settings, &mut out);
-    write_frame(WINDOW_UPDATE, 0, 0, &WINDOW_GROWTH.to_be_bytes(), &mut out);
-
-    let mut block = vec![0, 0, 0, 0, 255];
-    for (name, value) in [
-        (":method", "GET"),
-        (":scheme", "https"),
-        (":authority", host),
-        (":path", path),
-    ] {
-        block.extend_from_slice(&encode(name, value));
+fn windows(browser: Browser) -> (u32, u32) {
+    match browser {
+        Browser::Chrome => (6_291_456, 15_663_105),
+        Browser::Safari => (1 << 21, 10_420_225),
     }
-    for (name, value) in HEADERS {
+}
+
+pub fn request(
+    host: &str,
+    path: &str,
+    cookies: &str,
+    browser: Browser,
+    is_redirected: bool,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    let is_chrome = browser == Browser::Chrome;
+    let (window, growth) = windows(browser);
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    let mut settings = if is_chrome {
+        vec![0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4]
+    } else {
+        vec![0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 4]
+    };
+    settings.extend_from_slice(&window.to_be_bytes());
+    settings.extend_from_slice(if is_chrome {
+        &[0, 6, 0, 4, 0, 0]
+    } else {
+        &[0, 9, 0, 0, 0, 1]
+    });
+    write_frame(SETTINGS, 0, 0, &settings, &mut out);
+    write_frame(WINDOW_UPDATE, 0, 0, &growth.to_be_bytes(), &mut out);
+
+    let mut block = vec![if is_chrome { 128 } else { 0 }, 0, 0, 0, 255];
+    let first = [
+        (":method", "GET"),
+        (":authority", host),
+        (":scheme", "https"),
+    ];
+    let order = if is_chrome { [0, 1, 2] } else { [0, 2, 1] };
+    for i in order {
+        block.extend_from_slice(&encode(first[i].0, first[i].1));
+    }
+    block.extend_from_slice(&encode(":path", path));
+    for (name, value) in headers(browser, is_redirected) {
         block.extend_from_slice(&encode(&name.to_ascii_lowercase(), value));
     }
-    if !cookies.is_empty() {
+    if is_chrome {
+        for cookie in cookies.split("; ") {
+            if !cookie.is_empty() {
+                block.extend_from_slice(&encode("cookie", cookie));
+            }
+        }
+        block.extend_from_slice(&encode("priority", "u=0, i"));
+    } else if !cookies.is_empty() {
         block.extend_from_slice(&encode("cookie", cookies));
     }
     if block.len() > MAX_FRAME {
         return Err("URL too long");
     }
     let flags = END_STREAM | END_HEADERS | PRIORITY;
-    write_frame(HEADERS_FRAME, flags, 1, &block, &mut out);
-    Ok(out)
+    let mut frame = Vec::new();
+    write_frame(HEADERS_FRAME, flags, 1, &block, &mut frame);
+    if is_chrome {
+        return Ok(vec![out, frame]);
+    }
+    out.extend_from_slice(&frame);
+    Ok(vec![out])
 }
 
 fn write_frame(kind: u8, flags: u8, stream: u32, body: &[u8], out: &mut Vec<u8>) {
@@ -70,11 +107,17 @@ pub struct Exchange {
     response: Option<Response>,
     length: Option<usize>,
     encoding: String,
-    unreported: usize,
+    unreported: [usize; 2],
+    patience: [usize; 2],
 }
 
 impl Exchange {
-    pub fn new() -> Exchange {
+    pub fn new(browser: Browser) -> Exchange {
+        let (window, growth) = windows(browser);
+        let patience = match browser {
+            Browser::Chrome => [((START_WINDOW + growth) / 2) as usize, window as usize / 2],
+            Browser::Safari => [window as usize / 2 - 1; 2],
+        };
         Exchange {
             buffer: Vec::new(),
             received: 0,
@@ -84,7 +127,8 @@ impl Exchange {
             response: None,
             length: None,
             encoding: String::new(),
-            unreported: 0,
+            unreported: [0; 2],
+            patience,
         }
     }
 
@@ -157,12 +201,13 @@ impl Exchange {
                     return Err("response too long");
                 }
                 let is_last = flags & END_STREAM != 0;
-                self.unreported += body.len();
-                if !is_last && self.unreported >= STREAM_WINDOW as usize / 2 {
-                    let count = (self.unreported as u32).to_be_bytes();
-                    write_frame(WINDOW_UPDATE, 0, 0, &count, reply);
-                    write_frame(WINDOW_UPDATE, 0, 1, &count, reply);
-                    self.unreported = 0;
+                for stream in 0..2usize {
+                    self.unreported[stream] += body.len();
+                    if !is_last && self.unreported[stream] > self.patience[stream] {
+                        let count = (self.unreported[stream] as u32).to_be_bytes();
+                        write_frame(WINDOW_UPDATE, 0, stream as u32, &count, reply);
+                        self.unreported[stream] = 0;
+                    }
                 }
                 Ok(is_last)
             }
@@ -325,7 +370,7 @@ mod tests {
     }
 
     fn whole(list: &[(u8, u8, u32, &[u8])]) -> Result<Option<Response>, &'static str> {
-        Exchange::new().take(&frames(list), &mut Vec::new())
+        Exchange::new(Browser::Safari).take(&frames(list), &mut Vec::new())
     }
 
     fn page(body: &[u8]) -> Result<Option<Response>, &'static str> {
@@ -400,7 +445,7 @@ mod tests {
         ] {
             assert_eq!(whole(&list), page(body));
             let bytes = frames(&list);
-            let mut exchange = Exchange::new();
+            let mut exchange = Exchange::new(Browser::Safari);
             for (i, byte) in bytes.iter().enumerate() {
                 let result = exchange.take(&[*byte], &mut Vec::new());
                 if i + 1 == bytes.len() {
@@ -434,7 +479,10 @@ mod tests {
             (6, 1, 0, b"notagain"),
             (4, 1, 0, b""),
         ]);
-        assert_eq!(Exchange::new().take(&input, &mut reply), Ok(None));
+        assert_eq!(
+            Exchange::new(Browser::Safari).take(&input, &mut reply),
+            Ok(None)
+        );
         assert_eq!(
             reply,
             b"\0\0\0\x04\x01\0\0\0\0\0\0\x08\x06\x01\0\0\0\x0012345678"
@@ -449,11 +497,11 @@ mod tests {
             list.push((0, 0, 1, &part[..]));
         }
         let mut reply = Vec::new();
-        let mut exchange = Exchange::new();
+        let mut exchange = Exchange::new(Browser::Safari);
         exchange.take(&frames(&list[..64]), &mut reply).unwrap();
         assert_eq!(reply.len(), 9);
         reply.clear();
-        let mut exchange = Exchange::new();
+        let mut exchange = Exchange::new(Browser::Safari);
         exchange.take(&frames(&list), &mut reply).unwrap();
         assert_eq!(
             reply[9..],
@@ -499,7 +547,7 @@ mod tests {
         ] {
             assert!(whole(&list).is_err(), "{list:?}");
         }
-        let mut exchange = Exchange::new();
+        let mut exchange = Exchange::new(Browser::Safari);
         assert!(
             exchange
                 .take(b"HTTP/1.1 400 Bad Request\r\n\r\n", &mut Vec::new())
@@ -507,7 +555,11 @@ mod tests {
         );
         let mut silent = Vec::new();
         write_frame(6, 0, 0, b"12345678", &mut silent);
-        assert!(Exchange::new().take(&silent, &mut Vec::new()).is_err());
+        assert!(
+            Exchange::new(Browser::Safari)
+                .take(&silent, &mut Vec::new())
+                .is_err()
+        );
     }
 
     #[test]
@@ -524,12 +576,15 @@ mod tests {
     fn damaged_responses_never_panic() {
         let sized = [OK, &encode("content-length", "5")[..]].concat();
         let good = frames(&[(1, 4, 1, &sized), (0, 9, 1, b"\x02hello__")]);
-        assert_eq!(Exchange::new().take(&good, &mut Vec::new()), page(b"hello"));
+        assert_eq!(
+            Exchange::new(Browser::Safari).take(&good, &mut Vec::new()),
+            page(b"hello")
+        );
         for i in 0..good.len() {
             for flip in 1..=255u8 {
                 let mut damaged = good.clone();
                 damaged[i] ^= flip;
-                let _ = Exchange::new().take(&damaged, &mut Vec::new());
+                let _ = Exchange::new(Browser::Safari).take(&damaged, &mut Vec::new());
             }
         }
     }
@@ -538,9 +593,76 @@ mod tests {
     fn request_is_the_browsers() {
         let recorded = "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a000018040000000000000200000000000300000064000400200000000900000001000004080000000000009f000100012901250000000100000000ff8287418d2f91d35d055c87a6e32e3ef3bf04062f783f793d31408a4148b4a549275a42a13f8690e4b692d49f7ad8d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e63258700dae15c2da9fd66c7bf467fa5283752a988a4ea7fed4e25b1063d4c05e5da5370e51d8661c036b8570b753b0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f508d9bd9abfa5242cb40d25fa523b3609d1c01fb5105420c7aa00044cb4db8ebcf8e324859669cdd3ed48e04f83f";
         let cookies = "a=1; session=0123456789abcdefghij; b=two";
-        let sent = request("example.com:36987", "/x?y=1", cookies).unwrap();
-        assert_eq!(hex(&sent), recorded);
+        let sent = request(
+            "example.com:36987",
+            "/x?y=1",
+            cookies,
+            Browser::Safari,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hex(&sent.concat()), recorded);
         let long = "!".repeat(MAX_FRAME);
-        assert!(request("a.b", &long, "").is_err());
+        assert!(request("a.b", &long, "", Browser::Safari, false).is_err());
+        assert!(request("a.b", &long, "", Browser::Chrome, false).is_err());
+    }
+
+    #[test]
+    fn requests_are_chromes() {
+        let sent = request(
+            "localhost:18450",
+            "/some/path?q=1",
+            "",
+            Browser::Chrome,
+            false,
+        )
+        .unwrap();
+        assert_eq!((sent.len(), sent[0].len()), (2, 70));
+        assert_eq!(
+            hex(&sent.concat()),
+            "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef00010001dd01250000000180000000ff82418ba0e41d139d09b8179a6c1f87048b6107a4ac5634cffe76803f40874148b1275ad1ffb8fe6f4f61e935b4ff3f7de0fe42dbdfcfd29fce93a57858bb60ea93f9fbef07f226bf9fa53f9c473cd4154bd3d87a4bfcfdf783f90b6f7f3f408b4148b1275ad1ad49e33505023f30408d4148b1275ad1ad5d034ca7b29f07226d61634f53224092b6b9ac1c8558d520a4b6c2ad617b5a54251f01317ad9d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e632586d975765c53facd8f7e8cff4a506ea5531149d4ffda97a7b0f49580b6f2e05c0b814dc394761986d975765cf53ec497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b1d3cd1f46a4731581f734bf46a473158f058ebfa352398ac0ebaa6faf963e7efb4005defa1d75d0620d263d4c20d35459162f924e3aa62fdf782367efb4005dd408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275ad416cf023f31408a4148b4a549275a42a13f8690e4b692d49f50929bd9abfa5242cb40d25fa523b3e94f684c9f518b2d4b70ddf45abefb4005df4086aec31ec327d785b6007d286f"
+        );
+        let cookies = "first=1; second=two";
+        let sent = request(
+            "localhost:18445",
+            "/next?x=1",
+            cookies,
+            Browser::Chrome,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            hex(&sent.concat()),
+            "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef00010001ea01250000000180000000ff82418ba0e41d139d09b8179a69bf87048862a2f94ff9e600ff4092b6b9ac1c8558d520a4b6c2ad617b5a54251f01317ad9d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e632586d975765c53facd8f7e8cff4a506ea5531149d4ffda97a7b0f49580b6f2e05c0b814dc394761986d975765cf53ec497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b1d3cd1f46a4731581f734bf46a473158f058ebfa352398ac0ebaa6faf963e7efb4005defa1d75d0620d263d4c20d35459162f924e3aa62fdf782367efb4005dd408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275ad416cf023f31408a4148b4a549275a42a13f8690e4b692d49f40874148b1275ad1ffb8fe6f4f61e935b4ff3f7de0fe42dbdfcfd29fce93a57858bb60ea93f9fbef07f226bf9fa53f9c473cd4154bd3d87a4bfcfdf783f90b6f7f3f408b4148b1275ad1ad49e33505023f30408d4148b1275ad1ad5d034ca7b29f07226d61634f532250929bd9abfa5242cb40d25fa523b3e94f684c9f518b2d4b70ddf45abefb4005df608594d6213007608741487aa4813e0f4086aec31ec327d785b6007d286f"
+        );
+    }
+
+    #[test]
+    fn chrome_reopens_each_window_by_itself() {
+        let mut exchange = Exchange::new(Browser::Chrome);
+        let mut reply = Vec::new();
+        let mut input = Vec::new();
+        write_frame(SETTINGS, 0, 0, &[], &mut input);
+        write_frame(HEADERS_FRAME, END_HEADERS, 1, OK, &mut input);
+        for _ in 0..192 {
+            write_frame(DATA, 0, 1, &[0; MAX_FRAME], &mut input);
+        }
+        assert_eq!(exchange.take(&input, &mut reply), Ok(None));
+        assert_eq!(hex(&reply), "000000040100000000");
+        reply.clear();
+        input.clear();
+        write_frame(DATA, 0, 1, &[0; 1], &mut input);
+        assert_eq!(exchange.take(&input, &mut reply), Ok(None));
+        assert_eq!(hex(&reply), "00000408000000000100300001");
+        reply.clear();
+        input.clear();
+        for _ in 0..288 {
+            write_frame(DATA, 0, 1, &[0; MAX_FRAME], &mut input);
+        }
+        assert_eq!(exchange.take(&input, &mut reply), Ok(None));
+        assert_eq!(
+            hex(&reply),
+            "0000040800000000010030400000000408000000000000780001"
+        );
     }
 }

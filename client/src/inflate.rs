@@ -1,4 +1,5 @@
 use crate::brotli::unbrotli;
+use crate::zstd::unzstd;
 
 const LENGTHS: [(u16, u32); 29] = [
     (3, 0),
@@ -43,6 +44,7 @@ pub fn unpack(encoding: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, &'
     match encoding {
         "" | "identity" => Ok(body),
         "br" => unbrotli(&body, limit),
+        "zstd" => unzstd(&body, limit),
         "gzip" | "x-gzip" => gunzip(&body, limit),
         "deflate" if is_zlib(&body) => zlib(&body, limit),
         "deflate" => inflate(&body, limit).map(|(out, _)| out),
