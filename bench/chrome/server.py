@@ -1,6 +1,8 @@
 import argparse
+import os
 import socket
 import ssl
+import threading
 import time
 
 parser = argparse.ArgumentParser()
@@ -9,8 +11,11 @@ parser.add_argument("count", type=int)
 parser.add_argument("certificate")
 parser.add_argument("key")
 parser.add_argument("--curve")
-parser.add_argument("--redirect")
+parser.add_argument("--redirect", action="append", default=[])
 parser.add_argument("--http1", action="store_true")
+parser.add_argument("--close", action="store_true")
+parser.add_argument("--large", type=int, default=0)
+parser.add_argument("--table", type=int)
 arguments = parser.parse_args()
 
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -18,51 +23,135 @@ context.load_cert_chain(arguments.certificate, arguments.key)
 context.set_alpn_protocols(["http/1.1"] if arguments.http1 else ["h2", "http/1.1"])
 if arguments.curve:
     context.set_ecdh_curve(arguments.curve)
+redirects = list(arguments.redirect)
 
 
 def text(value):
     return bytes([len(value)]) + value.encode()
 
 
-def redirect(location):
+def frame(kind, flags, stream, body):
+    return len(body).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + body
+
+
+def redirect(location, stream):
+    cookies = ("first=1", "second=two")
     if arguments.http1:
-        return (
-            f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nSet-Cookie: first=1\r\n"
-            "Set-Cookie: second=two\r\nContent-Length: 0\r\n\r\n"
-        ).encode()
+        close = "Connection: close\r\n" if arguments.close else ""
+        lines = "".join(f"Set-Cookie: {cookie}\r\n" for cookie in cookies)
+        return f"HTTP/1.1 302 Found\r\nLocation: {location}\r\n{lines}{close}Content-Length: 0\r\n\r\n".encode()
     block = b"\x08" + text("302") + b"\x0f\x1f" + text(location)
-    for cookie in ("first=1", "second=two"):
+    for cookie in cookies:
         block += b"\x0f\x28" + text(cookie)
-    return len(block).to_bytes(3, "big") + b"\x01\x05\x00\x00\x00\x01" + block
+    return frame(1, 4, stream, block)
 
 
-server = socket.create_server(("127.0.0.1", arguments.port))
-done = 0
-while done < arguments.count:
-    raw, _ = server.accept()
+def requests(data):
+    if arguments.http1:
+        return [1] * data.count(b"\r\n\r\n")
+    out, at = [], 24
+    while at + 9 <= len(data):
+        length = int.from_bytes(data[at:at + 3], "big")
+        if data[at + 3] == 1:
+            out.append(int.from_bytes(data[at + 5:at + 9], "big"))
+        at += 9 + length
+    return out
+
+
+def windows(data):
+    out, at = {}, 24
+    while at + 9 <= len(data):
+        length = int.from_bytes(data[at:at + 3], "big")
+        body = data[at + 9:at + 9 + length]
+        stream = int.from_bytes(data[at + 5:at + 9], "big")
+        if data[at + 3] == 8 and len(body) == 4:
+            out[stream] = out.get(stream, 0) + int.from_bytes(body, "big")
+        if data[at + 3] == 4 and not data[at + 4] & 1:
+            for i in range(0, len(body) - 5, 6):
+                if body[i:i + 2] == b"\0\x04":
+                    out["start"] = int.from_bytes(body[i + 2:i + 6], "big")
+        at += 9 + length
+    return out
+
+
+def receive(connection, data, wait):
+    connection.settimeout(wait)
+    try:
+        part = connection.recv(65536)
+    except (TimeoutError, ssl.SSLWantReadError):
+        return data, True
+    return data + part, bool(part)
+
+
+def large(connection, data):
+    connection.sendall(frame(1, 4, 1, b"\x88\x0f\x10" + text("text/html")))
+    sent = 0
+    while sent < arguments.large:
+        allowed = windows(data)
+        room = min(65535 + allowed.get(0, 0), allowed.get("start", 65535) + allowed.get(1, 0)) - sent
+        size = min(16384, arguments.large - sent, room)
+        if size <= 0:
+            data, alive = receive(connection, data, 5)
+            if not alive:
+                break
+            continue
+        sent += size
+        connection.sendall(frame(0, sent == arguments.large, 1, b"a" * size))
+        data, _ = receive(connection, data, 0.0001)
+    return data
+
+
+def serve(raw):
+    global done
     try:
         connection = context.wrap_socket(raw, server_side=True)
     except (ssl.SSLError, OSError):
-        continue
+        return
     suite = connection.cipher()[0]
     if not arguments.http1:
-        connection.sendall(bytes.fromhex("000000040000000000"))
-    connection.settimeout(1)
+        table = b"" if arguments.table is None else b"\0\x01" + arguments.table.to_bytes(4, "big")
+        connection.sendall(frame(4, 0, 0, table))
     data = b""
-    end = time.time() + 1
-    answered = False
+    answered = 0
+    end = time.time() + 1.5
     try:
         while time.time() < end:
-            part = connection.recv(65536)
-            if not part:
+            data, alive = receive(connection, data, 0.3)
+            if not alive:
                 break
-            data += part
-            if arguments.redirect and not answered:
-                connection.sendall(redirect(arguments.redirect))
-                answered = True
-    except (TimeoutError, ssl.SSLError, OSError):
+            asked = requests(data)
+            if arguments.large and asked and not answered:
+                answered = 1
+                data = large(connection, data)
+                end = time.time() + 1.5
+            while not arguments.large and answered < len(asked):
+                with lock:
+                    location = redirects.pop(0) if redirects else None
+                if location is None:
+                    break
+                connection.sendall(redirect(location, asked[answered]))
+                answered += 1
+                end = time.time() + 1.5
+                if arguments.close:
+                    end = 0
+    except (ssl.SSLError, OSError):
+        pass
+    try:
+        connection.unwrap()
+    except (ssl.SSLError, OSError):
         pass
     connection.close()
-    if data:
-        done += 1
-        print(suite, data.hex(), flush=True)
+    with lock:
+        if data:
+            done += 1
+            print(suite, data.hex(), flush=True)
+        if done >= arguments.count:
+            os._exit(0)
+
+
+lock = threading.Lock()
+server = socket.create_server(("127.0.0.1", arguments.port))
+done = 0
+while True:
+    raw, _ = server.accept()
+    threading.Thread(target=serve, args=(raw,)).start()

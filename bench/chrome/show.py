@@ -61,7 +61,12 @@ def extension(kind, body):
         assert len(payload) in (144, 176, 208, 240), len(payload)
         return f"type {kind_} kdf {kdf} aead {aead} config random enc {len(enc)} payload 144..240"
     if kind == 41:
-        return f"{len(body)} bytes"
+        tickets, proofs, count = reader.block(2), reader.block(2), 0
+        while tickets.at < len(tickets.data):
+            tickets.block(2)
+            tickets.take(4)
+            count += 1
+        return f"{count} ticket, proof of {len(proofs.data) - 1} bytes"
     return body.hex()
 
 
