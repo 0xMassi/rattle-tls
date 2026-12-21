@@ -28,7 +28,7 @@ for header in "${headers[@]}"; do dress+=(-H "$header"); done
 ask() {
   local who=$1 url=$2 body=$3
   case $who in
-    curl) curl -sL -b "" --http2 --max-time 30 -A webclaw-rattle-baseline -o "$body" -w '%{http_code}' "$url" ;;
+    curl) curl -sL -b "" --http2 --max-time 30 -A rattle-tls-baseline -o "$body" -w '%{http_code}' "$url" ;;
     curl-dressed) curl -sL -b "" --http2 --max-time 30 "${dress[@]}" -o "$body" -w '%{http_code}' "$url" ;;
     ours) "$out/client" "$url" "$body" 2> "$body.error" | tail -1 | sed 's/.*,//' ;;
     reference) "$REFERENCE" -sL -b "" --max-time 30 -o "$body" -w '%{http_code}' "$url" ;;

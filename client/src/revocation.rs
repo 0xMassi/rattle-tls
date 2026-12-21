@@ -23,7 +23,7 @@ pub enum Status {
 pub fn check(links: &[Link], staple: Option<&[u8]>, now: i64) -> Result<(), String> {
     let cache = std::env::var("HOME")
         .ok()
-        .map(|home| Path::new(&home).join(".cache/webclaw-rattle"));
+        .map(|home| Path::new(&home).join(".cache/rattle-tls"));
     for (i, link) in links.iter().enumerate() {
         let staple = if i + 1 == links.len() { staple } else { None };
         match status(link, staple, now, cache.as_deref())? {

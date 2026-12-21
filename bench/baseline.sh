@@ -7,7 +7,7 @@ echo "url,run,dns_ms,connect_ms,tls_ms,ttfb_ms,total_ms,http_code" > "$out"
 while read -r url; do
   [ -z "$url" ] && continue
   for i in $(seq 1 "$runs"); do
-    curl -s -o /dev/null --http1.1 --tlsv1.3 --max-time 20 -A "webclaw-rattle-baseline" \
+    curl -s -o /dev/null --http1.1 --tlsv1.3 --max-time 20 -A "rattle-tls-baseline" \
       -w "%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{http_code}\n" "$url" 2>/dev/null \
     | awk -v u="$url" -v r="$i" '{printf "%s,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n", u, r, $1*1000, ($2-$1)*1000, ($3-$2)*1000, ($4-$3)*1000, $5*1000, $6}' >> "$out" \
     || true

@@ -1,8 +1,10 @@
-# webclaw-rattle
+# rattle-tls
 
-Private spike: can [Rattle](https://github.com/anthropics/rattle) carry a webclaw fetch path (TCP + TLS + HTTP), and what does it cost in latency?
+> **Experimental research project.** This is a from-scratch TLS 1.3 + HTTP/2 client and a set of formally verified cryptographic primitives written in [Rattle](https://github.com/anthropics/rattle). It has **not** been security-audited, has known certificate/validation gaps listed below, and is **not intended for production use**.
 
-**Answer so far (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, and opens the same 15 of 18 hard sites. See [Built by Rattle](#built-by-rattle-2026-12-19). Proved so far: [SHA-256, SHA-384/512, HMAC, and HKDF](#hashes-hmac-and-hkdf-proved-2026-12-19).
+Started as an experiment for **webclaw**: can [Rattle](https://github.com/anthropics/rattle) carry a full fetch path (TCP + TLS 1.3 + HTTP/2 + browser wire emulation) with zero FFI, and what does it cost in latency?
+
+**Answer (2026-12-19): yes, and nothing measurable.** The client, TLS included, builds with Rattle without a source change, fetches real sites as fast as the rustc build, matches Chrome 158 byte-for-byte on the wire, and opens the same 15 of 18 hard sites. See [Built by Rattle](#built-by-rattle-2026-12-19). Proved so far: [SHA-256, SHA-384/512, HMAC, and HKDF](#hashes-hmac-and-hkdf-proved-2026-12-19).
 
 ## What Rattle gives us (read 2026-12-18)
 
@@ -20,10 +22,10 @@ TLS is written in Rattle from scratch, not called through FFI.
 2. TLS 1.3 + HTTP/1.1 client, same timings, first under rustc and then under Rattle.
 3. Certificate checks, then proofs.
 
-## Lab machine
+## Build environment
 
-- Linux x86-64 VM (16 vCPU, 64 GB RAM, Ubuntu 24.04).
-- Toolchain: `~/rattle`, bootstrap log in `~/setup.log`, compiler lands in `~/rattle/rattle/build/rattle`. Finished on 2026-12-19 after 3 h 20 min, stages 4 and 5 equal.
+- Rattle builds and Linux benchmarks were run on a 16-vCPU x86-64 Linux VM (64 GB RAM, Ubuntu 24.04).
+- Bootstrapping Rattle from source finished after 3 h 20 min (stages 4 and 5 equal).
 
 ## Baseline (2026-12-18, Linux x86-64, curl 8.5.0 + OpenSSL 3.0.13, TLS 1.3, HTTP/1.1, 10 fresh connections per URL)
 
@@ -53,7 +55,7 @@ On the lab machine, `client/build.sh OUTPUT -O3` builds it with Rattle, without 
 
 It checks certificates against the system's trusted authorities (or `SSL_CERT_FILE`): signatures up to a root, dates, usage, the site's name, and that the server owns the key. `client/test_certificates.sh CLIENT` runs it against servers with good and bad certificates.
 
-It also refuses revoked certificates. For each certificate below the root it takes the first usable evidence: the answer the server staples (OCSP), the authority's list (CRL), then a direct question to the authority (OCSP). With no usable evidence it refuses the site, except for certificates that live at most seven days and name no source. Evidence is kept for an hour in `~/.cache/webclaw-rattle`, and its signature is checked again on every use.
+It also refuses revoked certificates. For each certificate below the root it takes the first usable evidence: the answer the server staples (OCSP), the authority's list (CRL), then a direct question to the authority (OCSP). With no usable evidence it refuses the site, except for certificates that live at most seven days and name no source. Evidence is kept for an hour in `~/.cache/rattle-tls`, and its signature is checked again on every use.
 
 **It is still an experiment, with known gaps:** no Certificate Transparency, and no public suffix list. It refuses chains with name constraints, and sites named by IP address.
 
@@ -433,3 +435,7 @@ Medians of total time in ms, 10 runs each, compiler build paused, evidence kept 
 Brotli halves cloudflare.com and changes nothing else. curl asks for no compression, so part of the lead on large pages is smaller downloads, not a faster client. google.com is still slower because it sends Safari a page twice the size.
 
 One or two requests per site show what happened that evening, not a success rate.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
